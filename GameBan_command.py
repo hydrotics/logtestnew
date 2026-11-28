@@ -20,7 +20,7 @@ logger = logging.getLogger("discord-log-bot.game_ban")
 
 # Channel every /remote_ban result is also posted to. Paste the ban_logging channel ID here
 # (0 disables logging).
-BAN_LOGGING_CHANNEL_ID = 1576253578937372904
+BAN_LOGGING_CHANNEL_ID = 1426600282502070312
 
 _ROBLOX_API = CONFIG["roblox_api"]
 ROBLOX_USERS_API = str(_ROBLOX_API["users_url"])
