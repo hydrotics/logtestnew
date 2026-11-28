@@ -19,12 +19,9 @@ ApplyBoosterSettings = Callable[[int, int, int], None]
 GetBoosterSettings = Callable[[], tuple[int, int, int]]
 ApplyGroupRankSettings = Callable[[int, int, int, int, str, str, str], None]
 GetGroupRankSettings = Callable[[], tuple[int, int, int, int, str, str, str]]
+ApplyGameBanSettings = Callable[[list[int], list[int]], None]
+GetGameBanSettings = Callable[[], tuple[tuple[int, ...], tuple[int, ...]]]
 
-# ---------------------------------------------------------------------------
-# config.json loader
-# Every setting lives under "defaults" in config.json and is loaded at startup.
-# /settings changes only live in memory until the next restart.
-# ---------------------------------------------------------------------------
 CONFIG_PATH = Path(
     os.getenv("BOT_CONFIG_PATH") or Path(__file__).resolve().with_name("config.json")
 )
@@ -118,6 +115,8 @@ def build_settings_command(
     get_booster_settings: GetBoosterSettings,
     apply_group_rank_settings: ApplyGroupRankSettings,
     get_group_rank_settings: GetGroupRankSettings,
+    apply_game_ban_settings: ApplyGameBanSettings,
+    get_game_ban_settings: GetGameBanSettings,
 ) -> app_commands.Command:
     async def reply(interaction: discord.Interaction, message: str) -> None:
         if interaction.response.is_done():
@@ -159,6 +158,10 @@ def build_settings_command(
 
     def can_manage_group_rank(user: Any) -> bool:
         return is_main_staff_or_owner(user, manager=manager, owner_id=owner_id)
+
+    def can_manage_game_ban(user: Any) -> bool:
+        # Bot owner only. No role, staff team or manager can ever change these.
+        return getattr(user, "id", None) == owner_id
 
     async def validate_submit_context(
         interaction: discord.Interaction,
@@ -913,14 +916,117 @@ def build_settings_command(
                 "The values in `config.json` will be applied again on the next restart.",
             )
 
-    class SettingsMenuView(discord.ui.View):
+    class GameBanConfigModal(discord.ui.Modal, title="Game Ban Config"):
+        remote_ban_roles = discord.ui.Label(
+            text="Roles for /remote_ban",
+            description="Can ban players in game. Blank = owner only.",
+            component=discord.ui.RoleSelect(
+                placeholder="Select roles that can use /remote_ban",
+                min_values=0,
+                max_values=5,
+                required=False,
+            ),
+        )
+        fetch_ban_roles = discord.ui.Label(
+            text="Roles for /fetch_ban",
+            description="Can look up player bans. Blank = owner only.",
+            component=discord.ui.RoleSelect(
+                placeholder="Select roles that can use /fetch_ban",
+                min_values=0,
+                max_values=5,
+                required=False,
+            ),
+        )
+
         def __init__(self) -> None:
             super().__init__(timeout=UI_TIMEOUT)
+            remote_ids, fetch_ids = get_game_ban_settings()
+            self.remote_ban_roles.component.default_values = [
+                discord.Object(id=role_id) for role_id in remote_ids[:5]
+            ]
+            self.fetch_ban_roles.component.default_values = [
+                discord.Object(id=role_id) for role_id in fetch_ids[:5]
+            ]
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            # Owner only, checked again here in case the modal is ever reached another way.
+            if not can_manage_game_ban(interaction.user):
+                await reply(
+                    interaction, "Only the bot owner can change game ban settings."
+                )
+                return
+            guild = interaction.guild
+            if guild is None:
+                await reply(
+                    interaction,
+                    "Run this command inside the server you want to configure.",
+                )
+                return
+
+            remote_ids = [int(role.id) for role in self.remote_ban_roles.component.values]
+            fetch_ids = [int(role.id) for role in self.fetch_ban_roles.component.values]
+            for role_id in (*remote_ids, *fetch_ids):
+                if role_id == guild.id:
+                    await reply(
+                        interaction,
+                        "The @everyone role cannot be used here. Choose specific roles "
+                        "or leave a list blank for owner-only access.",
+                    )
+                    return
+                if guild.get_role(role_id) is None:
+                    await reply(
+                        interaction,
+                        "One of the selected roles could not be found in this server.",
+                    )
+                    return
+
+            try:
+                apply_game_ban_settings(remote_ids, fetch_ids)
+            except Exception:
+                logger.exception("Could not apply game ban settings")
+                await reply(
+                    interaction,
+                    "I could not apply the game ban settings. Check the bot logs and try again.",
+                )
+                return
+
+            remote_text = (
+                ", ".join(f"<@&{role_id}>" for role_id in remote_ids)
+                if remote_ids
+                else "not set (owner-only access)"
+            )
+            fetch_text = (
+                ", ".join(f"<@&{role_id}>" for role_id in fetch_ids)
+                if fetch_ids
+                else "not set (owner-only access)"
+            )
+            await reply(
+                interaction,
+                "**Game ban settings updated for this session.**\n"
+                f"/remote_ban roles: {remote_text}\n"
+                f"/fetch_ban roles: {fetch_text}\n\n"
+                "To keep these after a restart, set `game_ban.remote_ban_role_ids` and "
+                "`game_ban.fetch_ban_role_ids` in `config.json`.",
+            )
+
+    class SettingsMenuView(discord.ui.View):
+        def __init__(self, *, show_game_ban: bool = False) -> None:
+            super().__init__(timeout=UI_TIMEOUT)
+            # The Game ban button only exists on the owner's menu.
+            if not show_game_ban:
+                self.remove_item(self.game_ban)
 
         async def _owner_only(
             self, interaction: discord.Interaction, section: str = "general"
         ) -> bool:
-            if section == "booster":
+            if section == "game_ban":
+                if not can_manage_game_ban(interaction.user):
+                    await reply(
+                        interaction,
+                        "Only the bot owner can use game ban settings.",
+                    )
+                    return False
+            elif section == "booster":
                 if not can_use_booster_config(interaction.user):
                     await reply(
                         interaction,
@@ -1015,6 +1121,19 @@ def build_settings_command(
             if await self._owner_only(interaction):
                 await interaction.response.send_modal(CreationApprovalModal())
 
+        @discord.ui.button(
+            label="Game ban",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        async def game_ban(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction, section="game_ban"):
+                await interaction.response.send_modal(GameBanConfigModal())
+
     @app_commands.command(
         name="settings",
         description="Configure bot logging, roles, embed colour and creation channels (staff only).",
@@ -1037,7 +1156,7 @@ def build_settings_command(
 
         await interaction.response.send_message(
             "Choose a configuration section:",
-            view=SettingsMenuView(),
+            view=SettingsMenuView(show_game_ban=can_manage_game_ban(interaction.user)),
             ephemeral=True,
         )
 
