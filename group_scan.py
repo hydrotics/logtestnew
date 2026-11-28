@@ -119,6 +119,7 @@ STATUS_ACCEPTED = "**Status:** Accepted"
 STATUS_PENDING = "**Status:** Pending derank"
 STATUS_DERANKED = "**Status:** Deranked"
 STATUS_WAITING = "**Status:** Waiting for derank"
+STATUS_NOT_RANKED = "**Status:** Not ranked"  # a request still awaiting approval
 
 _ID_RE = re.compile(r"<@!?(\d{17,20})>|(?<![\d&#:])(\d{17,20})(?!\d)")
 _TOKEN_RE = re.compile(r"<(?:@&\d+|#\d+|a?:\w+:\d+|t:\d+(?::[a-zA-Z])?)>")
@@ -500,13 +501,20 @@ def _is_boosting(guild: discord.Guild, discord_id: int) -> bool:
 
 
 async def read_ranked_requests(
-    channel: discord.TextChannel, bot_id: int
+    channel: discord.TextChannel,
+    bot_id: int,
+    duplicates: list[discord.Message] | None = None,
 ) -> tuple[dict[tuple[int, int], Tracked], dict[tuple[int, str], Tracked], bool]:
     """Stream the review channel (newest first) and keep the newest request per user/Roblox
     account from the bot's own messages. Returns (by Roblox ID, older name-based requests,
-    whether the history limit was reached)."""
+    whether the history limit was reached).
+
+    If a list is passed as `duplicates`, older repeat requests for the same Roblox username
+    (still awaiting approval, or already approved) are appended to it and are NOT counted
+    as tracked. The newest request for each username is the one that is kept."""
     ranked: dict[tuple[int, int], Tracked] = {}
     legacy: dict[tuple[int, str], Tracked] = {}
+    seen: set[tuple[str, bool]] = set()
     scanned = 0
     async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
         scanned += 1
@@ -515,7 +523,8 @@ async def read_ranked_requests(
         embed = message.embeds[0]
         text = (embed.description or "") + "".join(f.value or "" for f in embed.fields)
         state = _request_state(text)
-        if state is None:
+        awaiting = state is None and duplicates is not None and STATUS_NOT_RANKED in text
+        if state is None and not awaiting:
             continue
         for row in message.components:
             for component in getattr(row, "children", ()):
@@ -523,12 +532,49 @@ async def read_ranked_requests(
                 if not match:
                     continue
                 discord_id, ref = int(match.group(1)), match.group(2)
+                if duplicates is not None and state != "deranked":
+                    ident = ((embed_roblox_name(embed) or ref).lower(), awaiting)
+                    if ident in seen:
+                        duplicates.append(message)
+                        continue
+                    seen.add(ident)
+                if awaiting:
+                    continue
                 tracked = Tracked(message.id, state, embed_roblox_name(embed) or ref)
                 if ref.isdigit():
                     ranked.setdefault((discord_id, int(ref)), tracked)
                 else:
                     legacy.setdefault((discord_id, ref), tracked)
     return ranked, legacy, scanned >= RANKED_HISTORY_LIMIT
+
+
+async def find_pending_request(
+    channel: discord.TextChannel, bot_id: int, roblox_id: int | None, roblox_name: str
+) -> discord.Message | None:
+    """The newest request in the review channel for this Roblox account that is still
+    awaiting approval (status "Not ranked"). Approved/deranked requests from the past are
+    ignored, so someone who boosts again later can request again. Stops at the first hit."""
+    wanted_name = roblox_name.lower()
+    async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
+        if message.author.id != bot_id or not message.embeds:
+            continue
+        embed = message.embeds[0]
+        text = (embed.description or "") + "".join(f.value or "" for f in embed.fields)
+        if STATUS_NOT_RANKED not in text:
+            continue
+        for row in message.components:
+            for component in getattr(row, "children", ()):
+                match = _RANK_ID_RE.fullmatch(getattr(component, "custom_id", "") or "")
+                if not match:
+                    continue
+                ref = match.group(2)
+                if (
+                    (roblox_id is not None and ref == str(roblox_id))
+                    or ref.lower() == wanted_name
+                    or (embed_roblox_name(embed) or "").lower() == wanted_name
+                ):
+                    return message
+    return None
 
 
 async def set_request_state(
@@ -631,6 +677,23 @@ async def cached_requests(
     return ranked, legacy
 
 
+async def delete_duplicate_requests(messages: list[discord.Message]) -> int:
+    """Delete the older repeat request messages found by read_ranked_requests. Returns how
+    many are now gone."""
+    removed = 0
+    for message in messages:
+        try:
+            await message.delete()
+            removed += 1
+        except discord.NotFound:
+            removed += 1
+        except discord.HTTPException:
+            logger.warning("Could not delete duplicate request %s", message.id, exc_info=True)
+    if removed:
+        _requests_cache["at"] = float("-inf")  # the cached scan is out of date now
+    return removed
+
+
 def install_member_update_hook(client: discord.Client, handler: Any) -> None:
     """discord.Client only keeps one on_member_update handler, so wrap the existing one
     instead of replacing it."""
@@ -691,12 +754,19 @@ def setup_fetch_rank(
         notes: list[str] = []
 
         if isinstance(review_channel, discord.TextChannel):
-            ranked, legacy, truncated = await read_ranked_requests(review_channel, bot_id())
+            duplicates: list[discord.Message] = []
+            ranked, legacy, truncated = await read_ranked_requests(
+                review_channel, bot_id(), duplicates
+            )
             if truncated:
                 notes.append(
                     f"Only the newest {RANKED_HISTORY_LIMIT} review-channel messages were read; "
                     "older requests aren't tracked."
                 )
+            if duplicates:
+                removed = await delete_duplicate_requests(duplicates)
+                if removed:
+                    notes.append(f"Removed {removed} duplicate request message(s).")
         else:
             if not legacy_text:
                 raise ReviewChannelUnavailable
@@ -738,6 +808,9 @@ def setup_fetch_rank(
         to_derank: list[Candidate] = []
         for (discord_id, roblox_id), tracked in ranked.items():
             if tracked.state == "deranked":
+                continue
+            if roblox_id in listed_roblox:
+                # The same Roblox account listed twice (duplicate requests); count it once.
                 continue
             tracked_count += 1
             listed_roblox.add(roblox_id)
@@ -1609,6 +1682,7 @@ _registered_clients: set[int] = set()
 _prompt_messages: dict[int, int] = {}
 _busy: set[int] = set()
 _submit_times: dict[int, float] = {}
+_submit_lock = asyncio.Lock()  # one request is checked + posted at a time, so two can't slip past the duplicate check
 
 _STATUS_RE = re.compile(r"\*\*Status:\*\*.*$", re.M)
 _NAME_IN_CODE_RE = re.compile(r"`([A-Za-z0-9_]{3,20})`")
@@ -1666,6 +1740,9 @@ def setup_booster_user_prompt(
         else:
             await interaction.response.send_message(message, ephemeral=True)
 
+    def bot_id() -> int:
+        return client.user.id if client.user else 0
+
     def lacks_booster_role(user: discord.User | discord.Member) -> bool:
         # Main staff and the bot owner may always request a rank.
         return (
@@ -1722,6 +1799,40 @@ def setup_booster_user_prompt(
         except (discord.HTTPException, AttributeError):
             logger.warning("Could not send booster rank fallback ping to %s", user_id, exc_info=True)
             return False
+
+    class ConfirmRemoveRequestView(discord.ui.View):
+        """Shown when a request's user is no longer in the group: lets staff delete the
+        request message from the review channel."""
+
+        def __init__(self, *, message: discord.Message) -> None:
+            super().__init__(timeout=300)
+            self.message = message
+
+        @discord.ui.button(label="Yes", style=discord.ButtonStyle.success)
+        async def yes(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+            if not is_staff(interaction.user):
+                await interaction.response.send_message(
+                    "You need the configured staff role to do this.", ephemeral=True
+                )
+                return
+            await interaction.response.defer()
+            try:
+                await self.message.delete()
+            except discord.NotFound:
+                pass  # already gone
+            except discord.HTTPException:
+                logger.exception("Could not delete booster request message %s", self.message.id)
+                await interaction.edit_original_response(
+                    content="I couldn't delete the request message. Check my permissions and try again.",
+                    view=None,
+                )
+                return
+            _requests_cache["at"] = float("-inf")  # the cached scan is out of date now
+            await interaction.edit_original_response(content="Request removed.", view=None)
+
+        @discord.ui.button(label="No", style=discord.ButtonStyle.danger)
+        async def no(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+            await interaction.response.edit_message(content="Request kept.", view=None)
 
     class MarkRankedButton(
         discord.ui.DynamicItem[discord.ui.Button],
@@ -1804,6 +1915,14 @@ def setup_booster_user_prompt(
 
             if status != "ranked":
                 reason = "is not in the group" if status == "none" else "is not ranked in the group"
+                if status == "none":
+                    # They left the group after requesting: offer to delete the stale request.
+                    await interaction.followup.send(
+                        f"{shown_name} {reason}.\n**Remove request?**",
+                        view=ConfirmRemoveRequestView(message=message),
+                        ephemeral=True,
+                    )
+                    return
                 await interaction.followup.send(f"{shown_name} {reason}.", ephemeral=True)
                 return
 
@@ -1925,7 +2044,7 @@ def setup_booster_user_prompt(
                 description=(
                     f"## Roblox username: `{roblox_name}`{profile_part}\n"
                     f"**Submitted by:** {user_obj.mention} · <t:{timestamp}:R>\n"
-                    "**Status:** Not ranked"
+                    f"{STATUS_NOT_RANKED}"
                 ),
                 colour=configured_colour(manager),
             )
@@ -1933,18 +2052,38 @@ def setup_booster_user_prompt(
             if avatar_url:
                 embed.set_thumbnail(url=avatar_url)
 
-            try:
-                await channel.send(
-                    embed=embed,
-                    view=rank_view(user_obj.id, str(roblox_id) if roblox_id else roblox_name),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                logger.exception("Could not forward booster rank request from %s", user_obj.id)
-                await reply(
-                    interaction, "Your request could not be sent. Please try again later."
-                )
-                return
+            async with _submit_lock:
+                # Only one request per Roblox account may be awaiting approval at a time.
+                # Past approved/deranked requests don't count, so re-boosting is still allowed.
+                try:
+                    existing = await find_pending_request(
+                        channel, bot_id(), roblox_id, roblox_name
+                    )
+                except discord.HTTPException:
+                    logger.warning(
+                        "Could not check for an existing request for %s", roblox_name, exc_info=True
+                    )
+                    existing = None
+                if existing is not None:
+                    await reply(
+                        interaction,
+                        f"`{roblox_name}` already has a request awaiting approval. "
+                        "Please wait for staff to review it instead of submitting another.",
+                    )
+                    return
+
+                try:
+                    await channel.send(
+                        embed=embed,
+                        view=rank_view(user_obj.id, str(roblox_id) if roblox_id else roblox_name),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.HTTPException:
+                    logger.exception("Could not forward booster rank request from %s", user_obj.id)
+                    await reply(
+                        interaction, "Your request could not be sent. Please try again later."
+                    )
+                    return
 
             await reply(interaction, "Your rank request has been sent to staff.")
 
