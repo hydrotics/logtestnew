@@ -42,6 +42,11 @@ from group_scan import (
     setup_booster_user_prompt,
     setup_fetch_rank,
 )
+from GameBan_command import (
+    apply_game_ban_settings,
+    build_game_ban_commands,
+    get_game_ban_settings,
+)
 
 load_dotenv()
 
@@ -84,6 +89,8 @@ intents.members = True
 
 
 FORUM_MANAGER_COMMANDS = {str(name) for name in CONFIG["bot"]["forum_manager_commands"]}
+# These check their own roles (set by the owner in /settings > Game ban) inside the command.
+GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban"}
 
 
 class LogCommandTree(app_commands.CommandTree):
@@ -104,6 +111,9 @@ class LogCommandTree(app_commands.CommandTree):
                     "This bot is configured for a different server.",
                 )
                 return False
+
+        if command_name in GAME_BAN_COMMANDS:
+            return True
 
         member_roles = (
             {role.id for role in interaction.user.roles}
@@ -239,6 +249,10 @@ class LogBot(discord.Client):
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
         )
+        game_ban_commands = build_game_ban_commands(
+            manager=log_manager,
+            owner_id=BOT_OWNER_ID,
+        )
         leaderboard_command = build_leaderboard_command(
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
@@ -253,12 +267,15 @@ class LogBot(discord.Client):
             get_booster_settings=get_booster_settings,
             apply_group_rank_settings=apply_group_rank_settings,
             get_group_rank_settings=get_group_rank_settings,
+            apply_game_ban_settings=apply_game_ban_settings,
+            get_game_ban_settings=get_game_ban_settings,
         )
         forum_commands = (
             build_create_log_commands(manager=log_manager, owner_id=BOT_OWNER_ID),
             build_status_command(manager=log_manager, owner_id=BOT_OWNER_ID),
             fetch_rank_command,
             booster_user_prompt_command,
+            *game_ban_commands,
             creation_prompt_command,
             leaderboard_command,
             settings_command,
