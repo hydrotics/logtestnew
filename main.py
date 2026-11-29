@@ -478,8 +478,8 @@ try:
     default_group_rank_booster_role_id = int(
         DEFAULT_SETTINGS["booster_group_rank"]["booster_role_id"]
     )
-    default_group_rank_username_thread_id = int(
-        DEFAULT_SETTINGS["booster_group_rank"]["username_thread_id"]
+    default_group_rank_username_channel_id = int(
+        DEFAULT_SETTINGS["booster_group_rank"]["username_channel_id"]
     )
     default_group_rank_channel_id = int(
         DEFAULT_SETTINGS["booster_group_rank"]["booster_rank_channel_id"]
@@ -513,7 +513,7 @@ except (TypeError, ValueError) as exc:
 
 apply_group_rank_settings(
     default_group_rank_booster_role_id,
-    default_group_rank_username_thread_id,
+    default_group_rank_username_channel_id,
     default_group_rank_channel_id,
     default_roleshift_channel_id,
     default_group_name,
