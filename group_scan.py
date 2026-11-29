@@ -38,7 +38,7 @@ def get_group_rank_settings() -> tuple[int, int, int, int, str, str, str]:
 
 def apply_group_rank_settings(
     booster_role_id: int,
-    username_thread_id: int,
+    username_channel_id: int,
     booster_rank_channel_id: int,
     roleshift_channel_id: int,
     group_name: str,
@@ -50,7 +50,7 @@ def apply_group_rank_settings(
 
     ids = (
         booster_role_id,
-        username_thread_id,
+        username_channel_id,
         booster_rank_channel_id,
         roleshift_channel_id,
     )
@@ -62,7 +62,7 @@ def apply_group_rank_settings(
         raise ValueError("Group name and roleshift labels cannot be blank.")
 
     BOOSTER_ID = int(booster_role_id)
-    BOOSTER_BUTTON_THREAD = int(username_thread_id)
+    BOOSTER_BUTTON_THREAD = int(username_channel_id)
     BOOSTER_RANK = int(booster_rank_channel_id)
     ROLESHIFT_CHANNEL = int(roleshift_channel_id)
     GROUP_NAME, ROLESHIFT_FROM, ROLESHIFT_TO = labels
@@ -71,7 +71,7 @@ def apply_group_rank_settings(
 _RANK_DEFAULTS = CONFIG["booster_group_rank"]
 apply_group_rank_settings(
     int(_RANK_DEFAULTS["booster_role_id"]),
-    int(_RANK_DEFAULTS["username_thread_id"]),
+    int(_RANK_DEFAULTS["username_channel_id"]),
     int(_RANK_DEFAULTS["booster_rank_channel_id"]),
     int(_RANK_DEFAULTS["roleshift_channel_id"]),
     str(_RANK_DEFAULTS["group_name"]),
@@ -1782,12 +1782,12 @@ def setup_booster_user_prompt(
             await target.send(embed=embed)
             return True
         except (discord.Forbidden, discord.HTTPException):
-            logger.info("Could not DM booster rank notice to %s; using thread fallback", user_id)
+            logger.info("Could not DM booster rank notice to %s; using channel fallback", user_id)
 
         if guild is None or not BOOSTER_BUTTON_THREAD:
             return False
         try:
-            channel = guild.get_thread(BOOSTER_BUTTON_THREAD) or await client.fetch_channel(
+            channel = guild.get_channel(BOOSTER_BUTTON_THREAD) or await client.fetch_channel(
                 BOOSTER_BUTTON_THREAD
             )
             ping = await channel.send(
@@ -2100,7 +2100,7 @@ def setup_booster_user_prompt(
                 discord.ui.TextDisplay(
                     "Click the button below & enter your Roblox username to "
                     "request the booster rank in the group.\n"
-                    "You will receive a DM or a mention in this thread once ranked."
+                    "You will receive a DM or a mention in this channel once ranked."
                 )
             )
             container.add_item(discord.ui.Separator(visible=True))
@@ -2132,33 +2132,33 @@ def setup_booster_user_prompt(
                 return
             await interaction.response.send_modal(RankRequestModal())
 
-    async def find_prompt_message(thread: discord.Thread) -> discord.Message | None:
-        prompt_id = _prompt_messages.get(thread.id)
+    async def find_prompt_message(channel: discord.TextChannel) -> discord.Message | None:
+        prompt_id = _prompt_messages.get(channel.id)
         if prompt_id is not None:
             try:
-                return await thread.fetch_message(prompt_id)
+                return await channel.fetch_message(prompt_id)
             except discord.NotFound:
-                _prompt_messages.pop(thread.id, None)
+                _prompt_messages.pop(channel.id, None)
             except discord.HTTPException:
-                logger.exception("Could not fetch tracked booster prompt in thread %s", thread.id)
+                logger.exception("Could not fetch tracked booster prompt in channel %s", channel.id)
                 return None
         try:
-            async for old in thread.history(limit=50):
+            async for old in channel.history(limit=50):
                 if client.user is None or old.author.id != client.user.id:
                     continue
                 # Matches both the old embed prompt and the Components V2 prompt.
                 if any(
                     embed.title == PROMPT_TITLE for embed in old.embeds
                 ) or _has_request_button(old.components):
-                    _prompt_messages[thread.id] = old.id
+                    _prompt_messages[channel.id] = old.id
                     return old
         except discord.HTTPException:
-            logger.exception("Could not search for the booster prompt in thread %s", thread.id)
+            logger.exception("Could not search for the booster prompt in channel %s", channel.id)
         return None
 
     @app_commands.command(
         name="booster-user-prompt",
-        description="Send the booster rank request button to the configured thread.",
+        description="Send the booster rank request button to the configured channel.",
     )
     @app_commands.guild_only()
     async def booster_user_prompt(interaction: discord.Interaction) -> None:
@@ -2175,7 +2175,7 @@ def setup_booster_user_prompt(
         if not (BOOSTER_BUTTON_THREAD and BOOSTER_RANK):
             await reply(
                 interaction,
-                "Set the username thread and booster rank channel under "
+                "Set the username channel and booster rank channel under "
                 "`booster_group_rank` in `config.json` first.",
             )
             return
@@ -2185,34 +2185,34 @@ def setup_booster_user_prompt(
 
         await interaction.response.defer(ephemeral=True)
         try:
-            thread = guild.get_thread(BOOSTER_BUTTON_THREAD) or await client.fetch_channel(
+            prompt_channel = guild.get_channel(BOOSTER_BUTTON_THREAD) or await client.fetch_channel(
                 BOOSTER_BUTTON_THREAD
             )
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            await reply(interaction, "I couldn't access the configured thread.")
+            await reply(interaction, "I couldn't access the configured username channel.")
             return
-        if not isinstance(thread, discord.Thread):
-            await reply(interaction, "The username thread ID must be a thread.")
+        if not isinstance(prompt_channel, discord.TextChannel):
+            await reply(interaction, "The username channel ID must be a text channel.")
             return
 
         try:
-            old_prompt = await find_prompt_message(thread)
+            old_prompt = await find_prompt_message(prompt_channel)
             if old_prompt is not None:
                 try:
                     await old_prompt.delete()
                 except discord.NotFound:
                     pass
-            message = await thread.send(view=PromptView())
-            _prompt_messages[thread.id] = message.id
+            message = await prompt_channel.send(view=PromptView())
+            _prompt_messages[prompt_channel.id] = message.id
         except discord.HTTPException:
             logger.exception("Could not send booster prompt")
             await reply(
                 interaction,
-                f"I could not send the prompt to {thread.mention}. Check my permissions there.",
+                f"I could not send the prompt to {prompt_channel.mention}. Check my permissions there.",
             )
             return
 
-        await reply(interaction, f"Booster rank prompt sent to {thread.mention}.")
+        await reply(interaction, f"Booster rank prompt sent to {prompt_channel.mention}.")
 
     client_key = id(client)
     if client_key not in _registered_clients:
