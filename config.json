@@ -57,8 +57,8 @@
       "request_timeout_seconds": 20
     },
     "rank_requests": {
-      "min_username_length": 5,
-      "max_username_length": 20,
+      "min_username_length": 4,
+      "max_username_length": 22,
       "max_file_bytes": 2097152,
       "legacy_users_file": "users.txt",
       "submit_cooldown_seconds": 60
