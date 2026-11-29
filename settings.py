@@ -720,15 +720,15 @@ def build_settings_command(
                 required=True,
             ),
         )
-        username_thread = discord.ui.Label(
-            text="Username thread ID",
-            description="Thread where the booster username-request button is posted.",
-            component=discord.ui.TextInput(
-                style=discord.TextStyle.short,
-                min_length=1,
-                max_length=20,
+        username_channel = discord.ui.Label(
+            text="Username channel",
+            description="Text channel where the booster username-request button is posted.",
+            component=discord.ui.ChannelSelect(
+                channel_types=[discord.ChannelType.text],
+                placeholder="Select the username channel",
+                min_values=1,
+                max_values=1,
                 required=True,
-                placeholder="Discord thread ID",
             ),
         )
         booster_rank_channel = discord.ui.Label(
@@ -758,7 +758,7 @@ def build_settings_command(
             super().__init__(timeout=UI_TIMEOUT)
             (
                 booster_role_id,
-                username_thread_id,
+                username_channel_id,
                 booster_rank_channel_id,
                 roleshift_channel_id,
                 _,
@@ -768,8 +768,8 @@ def build_settings_command(
             self.booster_role.component.default_values = (
                 [discord.Object(id=booster_role_id)] if booster_role_id else []
             )
-            self.username_thread.component.default = (
-                str(username_thread_id) if username_thread_id else ""
+            self.username_channel.component.default_values = (
+                [discord.Object(id=username_channel_id)] if username_channel_id else []
             )
             self.booster_rank_channel.component.default_values = (
                 [discord.Object(id=booster_rank_channel_id)]
@@ -787,11 +787,12 @@ def build_settings_command(
             assert guild is not None
 
             role_values = self.booster_role.component.values
+            username_channel_values = self.username_channel.component.values
             rank_channel_values = self.booster_rank_channel.component.values
-            if not role_values or not rank_channel_values:
+            if not role_values or not username_channel_values or not rank_channel_values:
                 await reply(
                     interaction,
-                    "Select the booster role and booster rank channel.",
+                    "Select the booster role, username channel and booster rank channel.",
                 )
                 return
 
@@ -803,26 +804,12 @@ def build_settings_command(
                 )
                 return
 
-            raw_thread_id = (self.username_thread.component.value or "").strip()
-            if not raw_thread_id.isdigit() or int(raw_thread_id) <= 0:
-                await reply(interaction, "Enter a valid Discord thread ID.")
-                return
-            username_thread_id = int(raw_thread_id)
-            thread = guild.get_thread(username_thread_id)
-            if thread is None:
-                try:
-                    thread = await interaction.client.fetch_channel(username_thread_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    await reply(interaction, "I couldn't access that username thread.")
-                    return
-            if (
-                not isinstance(thread, discord.Thread)
-                or thread.guild is None
-                or thread.guild.id != guild.id
-            ):
+            username_channel_id = int(username_channel_values[0].id)
+            username_channel = guild.get_channel(username_channel_id)
+            if not isinstance(username_channel, discord.TextChannel):
                 await reply(
                     interaction,
-                    "The username thread ID must belong to a thread in this server.",
+                    "The username channel must be a text channel in this server.",
                 )
                 return
 
@@ -891,7 +878,7 @@ def build_settings_command(
             try:
                 apply_group_rank_settings(
                     booster_role_id,
-                    username_thread_id,
+                    username_channel_id,
                     booster_rank_channel_id,
                     roleshift_channel_id,
                     current[4],
@@ -910,7 +897,7 @@ def build_settings_command(
                 interaction,
                 "**Booster group-rank settings updated for this session.**\n"
                 f"Booster role: <@&{booster_role_id}>\n"
-                f"Username thread: {thread.mention}\n"
+                f"Username channel: {username_channel.mention}\n"
                 f"Booster rank channel: {booster_rank_channel.mention}\n"
                 f"Roleshift forum post: {roleshift_thread.mention}\n\n"
                 "The values in `config.json` will be applied again on the next restart.",
