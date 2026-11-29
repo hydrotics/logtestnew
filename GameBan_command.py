@@ -7,9 +7,8 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, NamedTuple
+from typing import Any, Awaitable, Callable, NamedTuple
 
-# Components V2 requires discord.py 2.6.0 or newer.
 import aiohttp
 import discord
 from discord import app_commands
@@ -18,8 +17,6 @@ from settings import CONFIG
 
 logger = logging.getLogger("discord-log-bot.game_ban")
 
-# Channel every /remote_ban result is also posted to. Paste the ban_logging channel ID here
-# (0 disables logging).
 BAN_LOGGING_CHANNEL_ID = 1426600282502070312
 
 _ROBLOX_API = CONFIG["roblox_api"]
@@ -27,9 +24,13 @@ ROBLOX_USERS_API = str(_ROBLOX_API["users_url"])
 ROBLOX_THUMBNAILS_API = str(_ROBLOX_API["thumbnails_url"])
 REQUEST_TIMEOUT = float(_ROBLOX_API["request_timeout_seconds"])
 
-# Roblox Open Cloud "User Restrictions" endpoint (needs the universe the game belongs to).
+# Roblox Open Cloud "User Restrictions" endpoints (need the universe the game belongs to).
 OPEN_CLOUD_RESTRICTION_URL = (
     "https://apis.roblox.com/cloud/v2/universes/{universe_id}/user-restrictions/{user_id}"
+)
+# Change log of every restriction (ban / unban) in a universe. Used for the moderation history.
+OPEN_CLOUD_LOGS_URL = (
+    "https://apis.roblox.com/cloud/v2/universes/{universe_id}/user-restrictions:listLogs"
 )
 
 # Every ban is applied to each of these games. (Label shown in Discord, .env variable holding its universe ID.)
@@ -39,6 +40,15 @@ UNIVERSE_ENVS: tuple[tuple[str, str], ...] = (
 )
 
 ACCEPTED_COLOUR = discord.Colour(int(CONFIG["colours"]["accepted"]))
+
+# --- Moderation history settings -------------------------------------------------------------
+LOG_PAGE_SIZE = 100  # logs requested per page
+MAX_LOG_PAGES = 3  # hard cap on pages per game, keeps bandwidth tiny
+RECORDS_PER_PAGE = 3  # records shown per page in the history (use < > to flip pages)
+MAX_HISTORY_REASON = 200  # keeps each record compact
+HISTORY_MERGE_WINDOW = 120  # bans applied to several games within this many seconds are one record
+HISTORY_VIEW_TIMEOUT = 840  # seconds the buttons stay usable (kept under the 15 minute token life)
+HISTORY_EPHEMERAL = True  # only the person who clicked sees the history (keeps channels clean)
 
 
 def _role_ids(value: Any) -> tuple[int, ...]:
@@ -55,9 +65,6 @@ def _role_ids(value: Any) -> tuple[int, ...]:
             ids.append(role_id)
     return tuple(ids)
 
-
-# Roles allowed to use each command. The bot owner can always use them; nobody else can.
-# Empty = owner only. Changed live from /settings > Game ban (owner only); the starting values come
 # from config.json -> defaults.game_ban.remote_ban_role_ids / fetch_ban_role_ids.
 _GAME_BAN_DEFAULTS = CONFIG.get("game_ban", {})
 REMOTE_BAN_ROLE_IDS: tuple[int, ...] = _role_ids(_GAME_BAN_DEFAULTS.get("remote_ban_role_ids"))
@@ -78,6 +85,7 @@ MAX_USERNAME_LENGTH = 20
 MAX_DISPLAY_REASON = 400  # Roblox limit for the reason shown to the banned player
 MAX_PRIVATE_REASON = 1000  # Roblox limit for the staff-only reason
 MAX_SHOWN_REASON = 300  # keeps the reason section readable
+MAX_HEADSHOT_BYTES = 7_500_000  # Roblox headshots are tiny; never attach anything huge
 
 _USERNAME_RE = re.compile(r"[A-Za-z0-9_]+")
 _DURATION_RE = re.compile(r"(?:\d+[smhdw])+")
@@ -86,6 +94,17 @@ _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _PERMANENT_WORDS = {"inf", "perm", "permanent", "forever", "infinite", "indefinite"}
 # The staff member is stored on the ban itself (in the private reason), so no database is needed.
 _STAFF_TAG_RE = re.compile(r"\s*\[staff:(\d{15,25})\]\s*$")
+_FRACTION_RE = re.compile(r"\.(\d+)")
+
+_NO_PERMISSION = "You don't have permission to use this command."
+_BAD_USERNAME = (
+    f"That isn't a valid username. Use {MIN_USERNAME_LENGTH}-{MAX_USERNAME_LENGTH} "
+    "characters: letters, numbers and `_` only, with no spaces."
+)
+NOT_CONFIGURED_MESSAGE = (
+    "The ban API isn't configured. Set `BAN_API_KEY`, `BAN_UNIVERSE_ID_MAIN` and "
+    "`BAN_UNIVERSE_ID_TESTER` in `.env`."
+)
 
 
 class BanError(Exception):
@@ -103,6 +122,44 @@ class Restriction(NamedTuple):
         if self.seconds is None or self.start_ts is None:
             return None
         return int(self.start_ts) + self.seconds
+
+
+class PastBan(NamedTuple):
+    """One finished ban, rebuilt from Roblox's restriction change log."""
+
+    locations: tuple[str, ...]
+    start_ts: int
+    seconds: int | None  # None = permanent
+    end_ts: int  # when the player stopped being banned
+    how: str  # "expired", "lifted" or "replaced"
+    reason: str
+    staff_id: int | None
+    staff_label: str | None  # fallback text when the staff member isn't stored in the reason
+
+
+# --- Shared HTTP session -----------------------------------------------------------------------
+# One pooled session for the whole bot: connections to Roblox are reused instead of doing a new
+# DNS lookup + TLS handshake for every request of every command.
+_session: aiohttp.ClientSession | None = None
+
+
+def _get_session() -> aiohttp.ClientSession:
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+            connector=aiohttp.TCPConnector(limit=10, ttl_dns_cache=300),
+        )
+    return _session
+
+
+async def close_http_session() -> None:
+    """Optional: call once on bot shutdown to close the pooled session cleanly."""
+    if _session is not None and not _session.closed:
+        await _session.close()
+
+
+# --- Parsing helpers ---------------------------------------------------------------------------
 
 
 def parse_duration(text: str) -> tuple[str, int | None]:
@@ -135,7 +192,7 @@ def _parse_time(value: Any) -> float | None:
     if not value:
         return None
     text = str(value).strip().replace("Z", "+00:00")
-    text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+    text = _FRACTION_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
     try:
         moment = datetime.fromisoformat(text)
     except ValueError:
@@ -145,37 +202,46 @@ def _parse_time(value: Any) -> float | None:
     return moment.timestamp()
 
 
+def _parse_api_duration(duration: Any) -> int | None:
+    """Roblox sends durations like '3600s'. Missing/invalid = permanent (None)."""
+    if not duration:
+        return None
+    try:
+        return int(float(str(duration).rstrip("s")))
+    except ValueError:
+        return None
+
+
+def _split_private_reason(info: dict[str, Any]) -> tuple[str, int | None]:
+    """(reason, staff id) from a restriction / log entry; the staff tag lives in the private reason."""
+    private = str(info.get("privateReason") or "")
+    match = _STAFF_TAG_RE.search(private)
+    reason = _STAFF_TAG_RE.sub("", private).strip() or str(info.get("displayReason") or "").strip()
+    return reason or "No reason provided", int(match.group(1)) if match else None
+
+
 def parse_restriction(data: dict[str, Any]) -> Restriction | None:
     """The active game ban in an Open Cloud response, or None if there isn't one
     (no ban, lifted, or already expired)."""
     info = data.get("gameJoinRestriction") or {}
     if not info.get("active"):
         return None
-
     start_ts = _parse_time(info.get("startTime"))
-    seconds: int | None = None
-    duration = info.get("duration")
-    if duration:
-        try:
-            seconds = int(float(str(duration).rstrip("s")))
-        except ValueError:
-            seconds = None
+    seconds = _parse_api_duration(info.get("duration"))
     if seconds is not None and start_ts is not None and start_ts + seconds <= time.time():
         return None
-
-    private = str(info.get("privateReason") or "")
-    match = _STAFF_TAG_RE.search(private)
-    staff_id = int(match.group(1)) if match else None
-    reason = _STAFF_TAG_RE.sub("", private).strip() or str(info.get("displayReason") or "").strip()
-    return Restriction(start_ts, seconds, reason or "No reason provided", staff_id)
+    reason, staff_id = _split_private_reason(info)
+    return Restriction(start_ts, seconds, reason, staff_id)
 
 
-def _display_reason(reason: str) -> str:
+# --- Text helpers ------------------------------------------------------------------------------
+
+
+def _display_reason(reason: str, limit: int = MAX_SHOWN_REASON) -> str:
     """Keep the reason compact and safe to place after an inline label."""
-    value = reason.strip() or "No reason provided"
-    value = re.sub(r"\s+", " ", value)
-    if len(value) > MAX_SHOWN_REASON:
-        value = value[: MAX_SHOWN_REASON - 1] + "…"
+    value = re.sub(r"\s+", " ", reason.strip() or "No reason provided")
+    if len(value) > limit:
+        value = value[: limit - 1] + "…"
     return discord.utils.escape_markdown(value)
 
 
@@ -196,6 +262,248 @@ def _expires_text(seconds: int | None, expires_ts: int | None) -> str:
 def _locations_text(locations: list[str] | None) -> str:
     """e.g. 'Main & Tester'."""
     return " & ".join(locations) if locations else "None"
+
+
+# --- Moderation history ------------------------------------------------------------------------
+
+
+def _moderator_label(log: dict[str, Any]) -> str | None:
+    """Fallback staff text for bans issued outside this bot (e.g. the Creator Hub dashboard)."""
+    roblox_user = str((log.get("moderator") or {}).get("robloxUser") or "")
+    if roblox_user.startswith("users/") and roblox_user[6:].isdigit():
+        return f"Roblox user `{roblox_user[6:]}`"
+    return None
+
+
+def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> list[PastBan]:
+    """Turn Roblox's restriction change log into finished bans.
+
+    Every log entry is the state of the restriction after one change. An entry with
+    active=true starts a ban; the next entry (unban, or a new ban) or the ban's own expiry ends it.
+    Bans that are still running are left out - /fetch_ban already shows those.
+    """
+    chains: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+    for log in logs:
+        created = _parse_time(log.get("createTime"))
+        if created is not None:
+            chains.setdefault(str(log.get("place") or ""), []).append((created, log))
+
+    results: list[PastBan] = []
+
+    def close(current: dict[str, Any], at: float, how: str) -> None:
+        start, seconds = current["start"], current["seconds"]
+        if seconds is not None and start + seconds <= at:
+            at, how = start + seconds, "expired"
+        results.append(
+            PastBan(
+                (label,), int(start), seconds, int(at), how,
+                current["reason"], current["staff_id"], current["staff_label"],
+            )
+        )
+
+    for chain in chains.values():
+        chain.sort(key=lambda item: item[0])
+        current: dict[str, Any] | None = None
+        for created, log in chain:
+            if current is not None:
+                close(current, created, "replaced" if log.get("active") else "lifted")
+                current = None
+            if log.get("active"):
+                reason, staff_id = _split_private_reason(log)
+                current = {
+                    "start": _parse_time(log.get("startTime")) or created,
+                    "seconds": _parse_api_duration(log.get("duration")),
+                    "reason": reason,
+                    "staff_id": staff_id,
+                    "staff_label": _moderator_label(log),
+                }
+        # A ban with no later entry is either still running (skipped) or expired on its own.
+        if current is not None and current["seconds"] is not None:
+            expiry = current["start"] + current["seconds"]
+            if expiry <= now:
+                close(current, expiry, "expired")
+    return results
+
+
+def _merge_past_bans(groups: list[list[PastBan]]) -> list[PastBan]:
+    """Combine the per-game results, joining the same ban applied to several games
+    (same staff, reason and length, started moments apart). Newest first."""
+    merged: list[PastBan] = []
+    for ban in sorted((b for group in groups for b in group), key=lambda b: b.start_ts, reverse=True):
+        for index, other in enumerate(merged):
+            if (
+                other.seconds == ban.seconds
+                and other.reason == ban.reason
+                and other.staff_id == ban.staff_id
+                and abs(other.start_ts - ban.start_ts) <= HISTORY_MERGE_WINDOW
+                and not set(other.locations) & set(ban.locations)
+            ):
+                merged[index] = other._replace(
+                    locations=other.locations + ban.locations,
+                    end_ts=max(other.end_ts, ban.end_ts),
+                )
+                break
+        else:
+            merged.append(ban)
+    merged.sort(key=lambda b: b.start_ts, reverse=True)
+    return merged
+
+
+_HOW_TEXT = {
+    "expired": "expired",
+    "lifted": "lifted early",
+    "replaced": "replaced by a new ban",
+}
+
+
+def _record_text(number: int, ban: PastBan) -> str:
+    issued_by = f"<@{ban.staff_id}>" if ban.staff_id else (ban.staff_label or "Unknown")
+    return "\n".join(
+        [
+            f"### Record #{number}",
+            f"**Issued:** <t:{ban.start_ts}:f> · {issued_by}",
+            f"**Duration:** {_duration_text(ban.seconds)}",
+            f"**Unbanned:** <t:{ban.end_ts}:f> ({_HOW_TEXT.get(ban.how, ban.how)})",
+            f"**Locations:** {_locations_text(list(ban.locations))}",
+            f"**Reason:** {_display_reason(ban.reason, MAX_HISTORY_REASON)}",
+        ]
+    )
+
+
+class _GreyButton(discord.ui.Button):
+    def __init__(self, label: str, handler: Callable[[discord.Interaction], Awaitable[None]], disabled: bool = False) -> None:
+        super().__init__(style=discord.ButtonStyle.secondary, label=label, disabled=disabled)
+        self._handler = handler
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._handler(interaction)
+
+
+class _GatedView(discord.ui.LayoutView):
+    """Only people allowed to use /fetch_ban can press its buttons."""
+
+    def __init__(
+        self, timeout: float | None, may_view: Callable[[discord.User | discord.Member], bool]
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.may_view = may_view
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.may_view(interaction.user):
+            return True
+        await interaction.response.send_message(_NO_PERMISSION, ephemeral=True)
+        return False
+
+
+class HistoryPagerView(_GatedView):
+    """The moderation history: records separated by dividers, with < > buttons when there is
+    more than one page. Held in memory only until it times out."""
+
+    def __init__(
+        self,
+        *,
+        roblox_name: str,
+        roblox_id: int,
+        past_bans: tuple[PastBan, ...],
+        may_view: Callable[[discord.User | discord.Member], bool],
+    ) -> None:
+        pages = max(1, -(-len(past_bans) // RECORDS_PER_PAGE))
+        super().__init__(HISTORY_VIEW_TIMEOUT if pages > 1 else None, may_view)
+        self.pages = pages
+        self.roblox_name = roblox_name
+        self.roblox_id = roblox_id
+        self.past_bans = past_bans
+        self.page = 0
+        self.interaction: discord.Interaction | None = None
+        self.buttons: tuple[_GreyButton, _GreyButton] | None = None
+        self._render()
+
+    def _render(self) -> None:
+        self.clear_items()
+        container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
+        count = len(self.past_bans)
+        container.add_item(
+            discord.ui.TextDisplay(
+                "# **Moderation History**\n"
+                f"{discord.utils.escape_markdown(self.roblox_name)} (`{self.roblox_id}`) · "
+                f"{count} past ban{'' if count == 1 else 's'}"
+            )
+        )
+        start = self.page * RECORDS_PER_PAGE
+        for number, ban in enumerate(self.past_bans[start : start + RECORDS_PER_PAGE], start=start + 1):
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(_record_text(number, ban)))
+        if self.pages > 1:
+            self.buttons = (
+                _GreyButton("<", lambda i: self.turn_page(i, -1), self.page <= 0),
+                _GreyButton(">", lambda i: self.turn_page(i, 1), self.page >= self.pages - 1),
+            )
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(f"-# Page {self.page + 1}/{self.pages}"))
+            container.add_item(discord.ui.ActionRow(*self.buttons))
+        self.add_item(container)
+
+    async def turn_page(self, interaction: discord.Interaction, step: int) -> None:
+        self.page = min(max(self.page + step, 0), self.pages - 1)
+        self._render()
+        await interaction.response.edit_message(view=self)
+
+    async def on_timeout(self) -> None:
+        if self.interaction is not None and self.buttons is not None:
+            for button in self.buttons:
+                button.disabled = True
+            try:
+                await self.interaction.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+            self.interaction = None
+
+
+class HistoryLayoutView(_GatedView):
+    """The /fetch_ban result when the player has past bans. Everything is held in memory only
+    for a short time; the button switches itself off afterwards."""
+
+    def __init__(
+        self,
+        *,
+        roblox_name: str,
+        roblox_id: int,
+        past_bans: list[PastBan],
+        may_view: Callable[[discord.User | discord.Member], bool],
+    ) -> None:
+        super().__init__(HISTORY_VIEW_TIMEOUT, may_view)
+        self.roblox_name = roblox_name
+        self.roblox_id = roblox_id
+        self.past_bans: tuple[PastBan, ...] = tuple(past_bans)
+        self.message: discord.Message | None = None
+        self.history_button = _GreyButton("Moderation History", self.show_history)
+
+    async def show_history(self, interaction: discord.Interaction) -> None:
+        pager = HistoryPagerView(
+            roblox_name=self.roblox_name,
+            roblox_id=self.roblox_id,
+            past_bans=self.past_bans,
+            may_view=self.may_view,
+        )
+        await interaction.response.send_message(
+            view=pager,
+            ephemeral=HISTORY_EPHEMERAL,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        pager.interaction = interaction
+
+    async def on_timeout(self) -> None:
+        self.history_button.disabled = True
+        self.past_bans = ()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+            self.message = None
+
+
+# --- Views -------------------------------------------------------------------------------------
 
 
 async def _fetch_headshot_file(
@@ -230,10 +538,11 @@ async def _fetch_headshot_file(
         async with session.get(str(image_url)) as image_response:
             if image_response.status != 200:
                 return None
+            if (image_response.content_length or 0) > MAX_HEADSHOT_BYTES:
+                return None  # don't even download an unexpectedly large file
             image_bytes = await image_response.read()
 
-        # Roblox headshots are tiny; avoid attaching an unexpectedly large file.
-        if not image_bytes or len(image_bytes) > 7_500_000:
+        if not image_bytes or len(image_bytes) > MAX_HEADSHOT_BYTES:
             return None
 
         return discord.File(
@@ -271,7 +580,6 @@ def build_ban_view(
     ]
 
     if is_log_message:
-        # The log-channel copy states the ban reason as a quoted explanation.
         intro = (
             f"Player {safe_name} (`{roblox_id}`) has been banned for:\n"
             f"> {_display_reason(reason)}"
@@ -309,22 +617,23 @@ def build_ban_view(
                 "No logging channel is configured."
             )
 
-        # Leave one blank line after the announcement, then keep each label/value inline.
         public_details = details + [f"**Reason:** {_display_reason(reason)}"]
         content = "\n\n".join(
             ["# **Successfully Banned**\n" + announcement, "\n".join(public_details)]
         )
+        text = discord.ui.TextDisplay(content)
         if avatar_file is not None:
-            section = discord.ui.Section(
-                discord.ui.TextDisplay(content),
-                accessory=discord.ui.Thumbnail(
-                    media=avatar_file,
-                    description=f"{roblox_name} Roblox avatar",
-                ),
+            container.add_item(
+                discord.ui.Section(
+                    text,
+                    accessory=discord.ui.Thumbnail(
+                        media=avatar_file,
+                        description=f"{roblox_name} Roblox avatar",
+                    ),
+                )
             )
-            container.add_item(section)
         else:
-            container.add_item(discord.ui.TextDisplay(content))
+            container.add_item(text)
 
     view.add_item(container)
     return view
@@ -336,9 +645,21 @@ def build_status_view(
     roblox_id: int,
     restriction: Restriction | None,
     locations: list[str] | None = None,
+    past_bans: list[PastBan] | None = None,
+    may_view: Callable[[discord.User | discord.Member], bool] | None = None,
 ) -> discord.ui.LayoutView:
-    """Build the compact, text-only /fetch_ban result with a green accent."""
-    view = discord.ui.LayoutView(timeout=None)
+    """Build the compact, text-only /fetch_ban result with a green accent.
+
+    When the player has past bans, a grey "Moderation History" button is added."""
+    if past_bans and may_view is not None:
+        view: discord.ui.LayoutView = HistoryLayoutView(
+            roblox_name=roblox_name,
+            roblox_id=roblox_id,
+            past_bans=past_bans,
+            may_view=may_view,
+        )
+    else:
+        view = discord.ui.LayoutView(timeout=None)
     container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
     safe_name = discord.utils.escape_markdown(roblox_name)
 
@@ -365,8 +686,13 @@ def build_status_view(
         )
 
     container.add_item(discord.ui.TextDisplay(content))
+    if isinstance(view, HistoryLayoutView):
+        container.add_item(discord.ui.ActionRow(view.history_button))
     view.add_item(container)
     return view
+
+
+# --- Roblox API --------------------------------------------------------------------------------
 
 
 async def _lookup_user(session: aiohttp.ClientSession, username: str) -> dict[str, Any] | None:
@@ -425,6 +751,94 @@ async def _get_restriction(
     return None
 
 
+async def _get_restrictions(
+    session: aiohttp.ClientSession,
+    *,
+    api_key: str,
+    universes: list[tuple[str, str]],
+    user_id: int,
+) -> list[Restriction | None]:
+    """Check every game at the same time (same results as one-by-one, but faster)."""
+    outcomes = await asyncio.gather(
+        *(
+            _get_restriction(
+                session, api_key=api_key, universe_id=universe_id, label=label, user_id=user_id
+            )
+            for label, universe_id in universes
+        ),
+        return_exceptions=True,
+    )
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+    return list(outcomes)  # type: ignore[arg-type]
+
+
+async def _get_past_bans(
+    session: aiohttp.ClientSession,
+    *,
+    api_key: str,
+    universe_id: str,
+    label: str,
+    user_id: int,
+) -> list[PastBan]:
+    """Finished bans for a user in one game, from the restriction change log.
+
+    Never raises: history is a bonus, so a failure here must not break /fetch_ban."""
+    logs: list[dict[str, Any]] = []
+    token: str | None = None
+    try:
+        for _ in range(MAX_LOG_PAGES):
+            params: dict[str, Any] = {
+                "maxPageSize": LOG_PAGE_SIZE,
+                "filter": f"user == 'users/{user_id}'",
+            }
+            if token:
+                params["pageToken"] = token
+            async with session.get(
+                OPEN_CLOUD_LOGS_URL.format(universe_id=universe_id),
+                headers={"x-api-key": api_key},
+                params=params,
+            ) as response:
+                if response.status != 200:
+                    if response.status != 404:
+                        logger.warning(
+                            "Ban history lookup returned HTTP %s for the %s game",
+                            response.status,
+                            label,
+                        )
+                    break
+                data = await response.json()
+            logs.extend(data.get("logs") or [])
+            token = data.get("nextPageToken")
+            if not token:
+                break
+        return _past_bans_from_logs(logs, label, time.time())
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        logger.warning("Could not load ban history for %s (%s game)", user_id, label, exc_info=True)
+    except Exception:
+        logger.exception("Unexpected error while reading ban history for %s", user_id)
+    return []
+
+
+async def _get_ban_history(
+    session: aiohttp.ClientSession,
+    *,
+    api_key: str,
+    universes: list[tuple[str, str]],
+    user_id: int,
+) -> list[PastBan]:
+    groups = await asyncio.gather(
+        *(
+            _get_past_bans(
+                session, api_key=api_key, universe_id=universe_id, label=label, user_id=user_id
+            )
+            for label, universe_id in universes
+        )
+    )
+    return _merge_past_bans(list(groups))
+
+
 async def _apply_ban(
     session: aiohttp.ClientSession,
     *,
@@ -465,20 +879,14 @@ def _valid_username(name: str) -> bool:
 def _credentials() -> tuple[str, list[tuple[str, str]]] | None:
     """(api key, [(label, universe id), ...]) for every configured game, or None."""
     api_key = os.getenv("BAN_API_KEY", "").strip()
-    universes: list[tuple[str, str]] = []
-    for label, env_name in UNIVERSE_ENVS:
-        value = os.getenv(env_name, "").strip()
-        if value.isdigit():
-            universes.append((label, value))
+    universes = [
+        (label, value)
+        for label, env_name in UNIVERSE_ENVS
+        if (value := os.getenv(env_name, "").strip()).isdigit()
+    ]
     if not api_key or not universes:
         return None
     return api_key, universes
-
-
-NOT_CONFIGURED_MESSAGE = (
-    "The ban API isn't configured. Set `BAN_API_KEY`, `BAN_UNIVERSE_ID_MAIN` and "
-    "`BAN_UNIVERSE_ID_TESTER` in `.env`."
-)
 
 
 async def _send_ban_log(
@@ -516,6 +924,55 @@ async def _send_ban_log(
         return False
 
 
+# --- Command plumbing --------------------------------------------------------------------------
+
+
+async def _fail(interaction: discord.Interaction, message: str) -> None:
+    # The deferred reply is public, so remove it and send the error privately.
+    try:
+        await interaction.delete_original_response()
+    except discord.HTTPException:
+        pass
+    await interaction.followup.send(message, ephemeral=True)
+
+
+async def _reject(interaction: discord.Interaction, message: str) -> None:
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+async def _lookup_and_run(
+    interaction: discord.Interaction,
+    name: str,
+    work: Callable[[aiohttp.ClientSession, str, int], Awaitable[Any]],
+    *,
+    warn_text: str,
+    unexpected_text: str,
+    generic_message: str,
+) -> tuple[str, int, Any] | None:
+    """Look the Roblox user up, run `work`, and turn every failure into a private error message.
+    Returns (roblox_name, roblox_id, result), or None if an error was already sent."""
+    try:
+        session = _get_session()
+        user = await _lookup_user(session, name)
+        if user is None:
+            await _fail(
+                interaction,
+                f"I couldn't find a Roblox user named `{name}`. Check the spelling and try again.",
+            )
+            return None
+        roblox_name = str(user.get("name") or name)
+        roblox_id = int(user["id"])
+        return roblox_name, roblox_id, await work(session, roblox_name, roblox_id)
+    except BanError as exc:
+        await _fail(interaction, str(exc))
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        logger.warning("%s for %s", warn_text, name, exc_info=True)
+        await _fail(interaction, "Couldn't reach Roblox. Please try again later.")
+    except Exception:
+        logger.exception("Unexpected error during %s of %s", unexpected_text, name)
+        await _fail(interaction, generic_message)
+    return None
+
 
 def build_game_ban_commands(
     *, manager: Any, owner_id: int
@@ -527,14 +984,6 @@ def build_game_ban_commands(
         return isinstance(user, discord.Member) and any(
             user.get_role(role_id) is not None for role_id in role_ids
         )
-
-    async def fail(interaction: discord.Interaction, message: str) -> None:
-        # The deferred reply is public, so remove it and send the error privately.
-        try:
-            await interaction.delete_original_response()
-        except discord.HTTPException:
-            pass
-        await interaction.followup.send(message, ephemeral=True)
 
     @app_commands.command(
         name="remote_ban",
@@ -553,110 +1002,85 @@ def build_game_ban_commands(
         duration: str,
     ) -> None:
         if not may_use(interaction.user, REMOTE_BAN_ROLE_IDS):
-            await interaction.response.send_message(
-                "You don't have permission to use this command.",
-                ephemeral=True,
-            )
+            await _reject(interaction, _NO_PERMISSION)
             return
 
         name = roblox_username.strip()
         reason = reason.strip()
         if not _valid_username(name):
-            await interaction.response.send_message(
-                f"That isn't a valid username. Use {MIN_USERNAME_LENGTH}-{MAX_USERNAME_LENGTH} "
-                "characters: letters, numbers and `_` only, with no spaces.",
-                ephemeral=True,
-            )
+            await _reject(interaction, _BAD_USERNAME)
             return
         if not reason:
-            await interaction.response.send_message("The reason can't be blank.", ephemeral=True)
+            await _reject(interaction, "The reason can't be blank.")
             return
         try:
             duration_label, seconds = parse_duration(duration)
         except BanError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await _reject(interaction, str(exc))
             return
 
         credentials = _credentials()
         if credentials is None:
-            await interaction.response.send_message(NOT_CONFIGURED_MESSAGE, ephemeral=True)
+            await _reject(interaction, NOT_CONFIGURED_MESSAGE)
             return
         api_key, universes = credentials
 
         await interaction.response.defer()
 
-        try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-            ) as session:
-                user = await _lookup_user(session, name)
-                if user is None:
-                    await fail(
-                        interaction,
-                        f"I couldn't find a Roblox user named `{name}`. Check the spelling and try again.",
-                    )
-                    return
-                roblox_name = str(user.get("name") or name)
-                roblox_id = int(user["id"])
+        async def work(session: aiohttp.ClientSession, roblox_name: str, roblox_id: int):
+            existing = await _get_restrictions(
+                session, api_key=api_key, universes=universes, user_id=roblox_id
+            )
+            to_ban = [pair for pair, found in zip(universes, existing) if found is None]
+            if not to_ban:
+                raise BanError(
+                    f"Player `{roblox_name}` is already banned. Use /fetch_ban to view more info."
+                )
 
-                # Do not overwrite an existing active ban; direct staff to /fetch_ban.
-                # A game where they're already banned is left alone; the ban is only
-                # applied to the games where they aren't.
-                to_ban: list[tuple[str, str]] = []
-                for label, universe_id in universes:
-                    existing_restriction = await _get_restriction(
+            outcomes = await asyncio.gather(
+                *(
+                    _apply_ban(
                         session,
                         api_key=api_key,
                         universe_id=universe_id,
                         label=label,
                         user_id=roblox_id,
+                        reason=reason,
+                        seconds=seconds,
+                        staff_id=interaction.user.id,
                     )
-                    if existing_restriction is None:
-                        to_ban.append((label, universe_id))
-                if not to_ban:
-                    await fail(
-                        interaction,
-                        f"Player `{roblox_name}` is already banned. Use /fetch_ban to view more info.",
-                    )
-                    return
+                    for label, universe_id in to_ban
+                ),
+                return_exceptions=True,
+            )
+            banned_locations: list[str] = []
+            failures: list[str] = []
+            for (label, _), outcome in zip(to_ban, outcomes):
+                if isinstance(outcome, BanError):
+                    logger.warning("Ban failed in the %s game for %s: %s", label, roblox_id, outcome)
+                    failures.append(str(outcome))
+                elif isinstance(outcome, BaseException):
+                    raise outcome
+                else:
+                    banned_locations.append(label)
+            if not banned_locations:
+                raise BanError(failures[0])
 
-                banned_locations: list[str] = []
-                failures: list[str] = []
-                for label, universe_id in to_ban:
-                    try:
-                        await _apply_ban(
-                            session,
-                            api_key=api_key,
-                            universe_id=universe_id,
-                            label=label,
-                            user_id=roblox_id,
-                            reason=reason,
-                            seconds=seconds,
-                            staff_id=interaction.user.id,
-                        )
-                        banned_locations.append(label)
-                    except BanError as exc:
-                        logger.warning("Ban failed in the %s game for %s: %s", label, roblox_id, exc)
-                        failures.append(str(exc))
-                if not banned_locations:
-                    await fail(interaction, failures[0])
-                    return
+            return banned_locations, failures, await _fetch_headshot_file(session, roblox_id)
 
-                avatar_file = await _fetch_headshot_file(session, roblox_id)
-        except BanError as exc:
-            await fail(interaction, str(exc))
+        outcome = await _lookup_and_run(
+            interaction,
+            name,
+            work,
+            warn_text="Remote ban request failed",
+            unexpected_text="remote ban",
+            generic_message="Something went wrong while banning that user.",
+        )
+        if outcome is None:
             return
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            logger.warning("Remote ban request failed for %s", name, exc_info=True)
-            await fail(interaction, "Couldn't reach Roblox. Please try again later.")
-            return
-        except Exception:
-            logger.exception("Unexpected error during remote ban of %s", name)
-            await fail(interaction, "Something went wrong while banning that user.")
-            return
+        roblox_name, roblox_id, (banned_locations, failures, avatar_file) = outcome
 
         now = int(time.time())
-
         expires_ts = None if seconds is None else now + seconds
 
         def make_ban_view(
@@ -677,8 +1101,6 @@ def build_game_ban_commands(
                 locations=banned_locations,
             )
 
-        # Send the log copy first so the public confirmation only claims it was logged
-        # when Discord confirms that the log-channel message was sent.
         logged = await _send_ban_log(
             interaction,
             lambda: make_ban_view(
@@ -706,76 +1128,55 @@ def build_game_ban_commands(
     @app_commands.guild_only()
     async def fetch_ban(interaction: discord.Interaction, roblox_username: str) -> None:
         if not may_use(interaction.user, FETCH_BAN_ROLE_IDS):
-            await interaction.response.send_message(
-                "You don't have permission to use this command.",
-                ephemeral=True,
-            )
+            await _reject(interaction, _NO_PERMISSION)
             return
 
         name = roblox_username.strip()
         if not _valid_username(name):
-            await interaction.response.send_message(
-                f"That isn't a valid username. Use {MIN_USERNAME_LENGTH}-{MAX_USERNAME_LENGTH} "
-                "characters: letters, numbers and `_` only, with no spaces.",
-                ephemeral=True,
-            )
+            await _reject(interaction, _BAD_USERNAME)
             return
 
         credentials = _credentials()
         if credentials is None:
-            await interaction.response.send_message(NOT_CONFIGURED_MESSAGE, ephemeral=True)
+            await _reject(interaction, NOT_CONFIGURED_MESSAGE)
             return
         api_key, universes = credentials
 
         await interaction.response.defer()
 
-        try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-            ) as session:
-                user = await _lookup_user(session, name)
-                if user is None:
-                    await fail(
-                        interaction,
-                        f"I couldn't find a Roblox user named `{name}`. Check the spelling and try again.",
-                    )
-                    return
-                roblox_name = str(user.get("name") or name)
-                roblox_id = int(user["id"])
+        async def work(session: aiohttp.ClientSession, roblox_name: str, roblox_id: int):
+            # Current bans and past bans are looked up together; history never raises.
+            return await asyncio.gather(
+                _get_restrictions(session, api_key=api_key, universes=universes, user_id=roblox_id),
+                _get_ban_history(session, api_key=api_key, universes=universes, user_id=roblox_id),
+            )
 
-                banned_in: list[tuple[str, Restriction]] = []
-                for label, universe_id in universes:
-                    found = await _get_restriction(
-                        session,
-                        api_key=api_key,
-                        universe_id=universe_id,
-                        label=label,
-                        user_id=roblox_id,
-                    )
-                    if found is not None:
-                        banned_in.append((label, found))
-        except BanError as exc:
-            await fail(interaction, str(exc))
+        outcome = await _lookup_and_run(
+            interaction,
+            name,
+            work,
+            warn_text="Ban lookup failed",
+            unexpected_text="ban lookup",
+            generic_message="Something went wrong while looking up that user.",
+        )
+        if outcome is None:
             return
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            logger.warning("Ban lookup failed for %s", name, exc_info=True)
-            await fail(interaction, "Couldn't reach Roblox. Please try again later.")
-            return
-        except Exception:
-            logger.exception("Unexpected error during ban lookup of %s", name)
-            await fail(interaction, "Something went wrong while looking up that user.")
-            return
+        roblox_name, roblox_id, (restrictions, past_bans) = outcome
+        banned_in = [(label, r) for (label, _), r in zip(universes, restrictions) if r is not None]
 
         view = build_status_view(
             roblox_name=roblox_name,
             roblox_id=roblox_id,
-            # Ban details come from the first game they're banned in (Main before Tester).
             restriction=banned_in[0][1] if banned_in else None,
             locations=[label for label, _ in banned_in],
+            past_bans=past_bans,
+            may_view=lambda member: may_use(member, FETCH_BAN_ROLE_IDS),
         )
-        await interaction.followup.send(
+        sent = await interaction.followup.send(
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        if isinstance(view, HistoryLayoutView):
+            view.message = sent  # lets the button switch itself off when it times out
 
     return remote_ban, fetch_ban
