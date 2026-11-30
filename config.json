@@ -12,7 +12,10 @@
       "command_sync_attempts": 3,
       "database_directory": "/var/data",
       "database_filename": "bot_data.sqlite3",
-      "ui_timeout_seconds": 300
+      "ui_timeout_seconds": 300,
+      "activity_name": "Superstellar: Next Generation",
+      "log_level": "INFO",
+      "log_format": "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     },
     "main": {
       "staff_role_id": 1272262536905101402,
@@ -30,7 +33,7 @@
       "creation_approve_channel_id": 1561405702394749088
     },
     "booster": {
-      "booster_role_id": 1272262536905101402,
+      "booster_role_id": 1272315425966784621,
       "staff_team_role_id": 1272262536905101402,
       "reveal_archive_channel_id": 1561405506608701511
     },
@@ -79,6 +82,10 @@
       "accepted": "#2ECC71",
       "denied": "#E74C3C",
       "deranked": "#95A5A6"
+    },
+    "game_ban": {
+      "remote_ban_access": [1272262114110603338, 1304802614055145553, 1272262052676763659],
+      "fetch_ban_access": [1272262114110603338, 1304802614055145553, 1272262052676763659]
     }
   }
 }
