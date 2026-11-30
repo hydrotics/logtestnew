@@ -75,7 +75,9 @@
       "watch_duration_seconds": 840,
       "ranked_history_limit": 2000,
       "list_field_limit": 1000,
-      "max_list_fields": 3
+      "max_list_fields": 3,
+      "notification_channel_id": 1571488779896627280,
+      "leaderboard_channel_id": 1571488779896627280
     },
     "colours": {
       "fallback_embed": "#242429",
@@ -84,8 +86,17 @@
       "deranked": "#95A5A6"
     },
     "game_ban": {
-      "remote_ban_access": [1272262114110603338, 1304802614055145553, 1272262052676763659],
-      "fetch_ban_access": [1272262114110603338, 1304802614055145553, 1272262052676763659]
+      "remote_ban_role_ids": [
+        1272262114110603338,
+        1304802614055145553,
+        1272262052676763659
+      ],
+      "fetch_ban_role_ids": [
+        1272262114110603338,
+        1304802614055145553,
+        1272262052676763659
+      ],
+      "logging_channel_id": 1426600282502070312
     }
   }
 }
