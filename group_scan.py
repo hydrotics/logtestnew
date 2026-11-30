@@ -114,7 +114,7 @@ REQUEST_BUTTON_ID = "booster:request"
 RANK_BUTTON_ID = "booster:rank"
 DERANK_BUTTON_ID = "booster:derank"
 
-NOTIFY_CHANNEL = 1571488779896627280
+NOTIFY_CHANNEL = int(_DERANK["notification_channel_id"])
 NOTIFIED_MAX = 500
 SUBMIT_TIMES_MAX = 500
 
