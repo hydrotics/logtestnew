@@ -1174,6 +1174,7 @@ def build_game_ban_commands(
         )
         sent = await interaction.followup.send(
             view=view,
+            ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
         if isinstance(view, HistoryLayoutView):
