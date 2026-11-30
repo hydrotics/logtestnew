@@ -24,6 +24,7 @@ _COLOURS = CONFIG["colours"]
 GROUP_ID = int(_ROBLOX_GROUP["group_id"])
 GROUP_ROLE: str | int | list[str | int] = _ROBLOX_GROUP["group_role"]
 
+
 def get_group_rank_settings() -> tuple[int, int, int, int, str, str, str]:
     return (
         int(BOOSTER_ID),
@@ -83,7 +84,7 @@ MIN_USERNAME_LENGTH = int(_RANK_REQUESTS["min_username_length"])
 MAX_USERNAME_LENGTH = int(_RANK_REQUESTS["max_username_length"])
 MAX_FILE_BYTES = int(_RANK_REQUESTS["max_file_bytes"])
 LEGACY_USERS_FILE = str(_RANK_REQUESTS["legacy_users_file"]).strip()
-SUBMIT_COOLDOWN = float(_RANK_REQUESTS["submit_cooldown_seconds"])  # seconds between rank requests from the same user
+SUBMIT_COOLDOWN = float(_RANK_REQUESTS["submit_cooldown_seconds"])
 
 ROBLOX_PAGE_SIZE = int(_ROBLOX_API["page_size"])
 ROBLOX_MAX_PAGES = int(_ROBLOX_API["max_pages"])
@@ -91,10 +92,10 @@ ROBLOX_MAX_RETRIES = int(_ROBLOX_API["max_retries"])
 
 BOOSTER_CACHE_TTL = float(_DERANK["booster_cache_ttl_seconds"])
 BOOSTER_CACHE_MIN_REFRESH = float(_DERANK["booster_cache_min_refresh_seconds"])
-WINDOW_TTL = float(_DERANK["window_ttl_seconds"])  # seconds a /fetch_rank list can still be used for logging
-WINDOW_MAX = int(_DERANK["window_max"])  # lists kept in memory at once
-WATCH_INTERVAL = float(_DERANK["watch_interval_seconds"])  # seconds between checks for newly deranked users
-WATCH_DURATION = float(_DERANK["watch_duration_seconds"])  # the ephemeral message can only be edited for ~15 minutes
+WINDOW_TTL = float(_DERANK["window_ttl_seconds"])
+WINDOW_MAX = int(_DERANK["window_max"])
+WATCH_INTERVAL = float(_DERANK["watch_interval_seconds"])
+WATCH_DURATION = float(_DERANK["watch_duration_seconds"])
 RANKED_HISTORY_LIMIT = int(_DERANK["ranked_history_limit"])
 LIST_FIELD_LIMIT = int(_DERANK["list_field_limit"])
 MAX_LIST_FIELDS = int(_DERANK["max_list_fields"])
@@ -106,20 +107,22 @@ ROBLOX_THUMBNAILS_API = str(_ROBLOX_API["thumbnails_url"])
 DEFAULT_EMBED_COLOUR = discord.Colour(int(_COLOURS["fallback_embed"]))
 ACCEPTED_COLOUR = discord.Colour(int(_COLOURS["accepted"]))
 DENIED_COLOUR = discord.Colour(int(_COLOURS["denied"]))
-DERANKED_COLOUR = discord.Colour(int(_COLOURS["deranked"]))
+DERANKED_COLOUR = DENIED_COLOUR
 
 PROMPT_TITLE = "Booster Rank Request"
 REQUEST_BUTTON_ID = "booster:request"
 RANK_BUTTON_ID = "booster:rank"
 DERANK_BUTTON_ID = "booster:derank"
 
-NOTIFY_CHANNEL = 1272268411145289831
+NOTIFY_CHANNEL = 1571488779896627280
+NOTIFIED_MAX = 500
+SUBMIT_TIMES_MAX = 500
 
 STATUS_ACCEPTED = "**Status:** Accepted"
 STATUS_PENDING = "**Status:** Pending derank"
 STATUS_DERANKED = "**Status:** Deranked"
 STATUS_WAITING = "**Status:** Waiting for derank"
-STATUS_NOT_RANKED = "**Status:** Not ranked"  # a request still awaiting approval
+STATUS_NOT_RANKED = "**Status:** Not ranked"
 
 _ID_RE = re.compile(r"<@!?(\d{17,20})>|(?<![\d&#:])(\d{17,20})(?!\d)")
 _TOKEN_RE = re.compile(r"<(?:@&\d+|#\d+|a?:\w+:\d+|t:\d+(?::[a-zA-Z])?)>")
@@ -196,7 +199,10 @@ async def _roblox_request(
         async with session.request(method, url, params=params, json=json) as response:
             status = response.status
             if status == 200:
-                return await response.json()
+                try:
+                    return await response.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    raise RobloxError("Roblox returned an unreadable response.")
             if status == 404:
                 raise RobloxError("Roblox group, role or user not found.")
             if status == 429 or status >= 500:
@@ -264,6 +270,11 @@ async def fetch_role_users(
             if not cursor:
                 break
             await asyncio.sleep(0.25)
+        else:
+            raise RobloxError(
+                "The booster role has more members than the configured page limit, "
+                "so the list was not trusted."
+            )
     return roles, list(users.values())
 
 
@@ -329,8 +340,7 @@ async def group_status(
             continue
         in_group = True
         held = entry.get("roles")
-        if not isinstance(held, list):
-            held = []
+        held = list(held) if isinstance(held, list) else []
         if isinstance(entry.get("role"), dict):
             held.append(entry["role"])
         for role in held:
@@ -352,10 +362,6 @@ async def group_status(
     return "member", found_names
 
 
-def profile_url(user_id: int) -> str:
-    return f"https://www.roblox.com/users/{user_id}/profile"
-
-
 def configured_colour(manager: Any) -> discord.Colour:
     colour = getattr(manager, "embed_colour", None)
     return colour if isinstance(colour, discord.Colour) else DEFAULT_EMBED_COLOUR
@@ -371,7 +377,7 @@ _registered_fetch_clients: set[int] = set()
 
 class Tracked(NamedTuple):
     message_id: int
-    state: str  # "accepted" | "pending" | "deranked"
+    state: str
     name: str
 
 
@@ -379,7 +385,7 @@ class Candidate(NamedTuple):
     discord_id: int
     roblox_id: int
     name: str
-    message_id: int | None  # approval message to mark Deranked (None for file checks)
+    message_id: int | None
 
 
 class DerankScan(NamedTuple):
@@ -387,15 +393,13 @@ class DerankScan(NamedTuple):
     still_boosting: int
     cleared: int
     to_derank: list[Candidate]
-    manual: list[tuple[str, int]]  # users file entries with no Discord ID above the name
+    manual: list[tuple[str, int]]
     from_requests: int
     from_file: int
     notes: list[str]
 
 
 class Window:
-    """The people listed by one /fetch_rank message. Kept in memory only, never saved."""
-
     __slots__ = ("at", "guild_id", "items", "embed")
 
     def __init__(self, guild_id: int, items: list[Candidate], embed: discord.Embed) -> None:
@@ -425,24 +429,27 @@ def pack_lines(lines: list[str], limit: int, max_fields: int) -> tuple[list[str]
     return chunks, shown
 
 
-def pack_roleshift_messages(
+def pack_roleshift_groups(
     entries: list[tuple[int, str]], staff_id: int, limit: int = 2000
-) -> list[str]:
+) -> list[tuple[str, int]]:
     if not entries:
         return []
     attribution = f"- {ROLESHIFT_FROM} -> {ROLESHIFT_TO} · Deranked by <@{staff_id}>"
     if len(entries) == 1:
         discord_id, roblox_name = entries[0]
         return [
-            f"- {GROUP_NAME} Roblox group\n"
-            f"- <@{discord_id}>\n"
-            f"- {roblox_name}\n"
-            f"{attribution}"
+            (
+                f"- {GROUP_NAME} Roblox group\n"
+                f"- <@{discord_id}>\n"
+                f"- {roblox_name}\n"
+                f"{attribution}",
+                1,
+            )
         ]
 
     header = f"- {GROUP_NAME} Roblox group\n\n"
     suffix = f"\n\n{attribution}"
-    chunks: list[str] = []
+    chunks: list[tuple[str, int]] = []
     current: list[str] = []
     for index, (discord_id, roblox_name) in enumerate(entries):
         line = f"<@{discord_id}> · {roblox_name}"
@@ -450,12 +457,18 @@ def pack_roleshift_messages(
             line += ","
         candidate = header + "\n".join([*current, line]) + suffix
         if current and len(candidate) > limit:
-            chunks.append(header + "\n".join(current) + suffix)
+            chunks.append((header + "\n".join(current) + suffix, len(current)))
             current = []
         current.append(line)
     if current:
-        chunks.append(header + "\n".join(current) + suffix)
+        chunks.append((header + "\n".join(current) + suffix, len(current)))
     return chunks
+
+
+def pack_roleshift_messages(
+    entries: list[tuple[int, str]], staff_id: int, limit: int = 2000
+) -> list[str]:
+    return [content for content, _ in pack_roleshift_groups(entries, staff_id, limit)]
 
 
 async def resolve_usernames(
@@ -485,9 +498,11 @@ def _request_state(text: str) -> str | None:
     return None
 
 
+def _embed_text(embed: discord.Embed) -> str:
+    return (embed.description or "") + "".join(f.value or "" for f in embed.fields)
+
+
 async def ensure_members_loaded(guild: discord.Guild) -> None:
-    """The derank check relies on the member cache; an unloaded cache would make boosters
-    look like they left."""
     if not guild.chunked:
         try:
             await guild.chunk()
@@ -503,28 +518,17 @@ def _is_boosting(guild: discord.Guild, discord_id: int) -> bool:
 async def read_ranked_requests(
     channel: discord.TextChannel,
     bot_id: int,
-    duplicates: list[discord.Message] | None = None,
 ) -> tuple[dict[tuple[int, int], Tracked], dict[tuple[int, str], Tracked], bool]:
-    """Stream the review channel (newest first) and keep the newest request per user/Roblox
-    account from the bot's own messages. Returns (by Roblox ID, older name-based requests,
-    whether the history limit was reached).
-
-    If a list is passed as `duplicates`, older repeat requests for the same Roblox username
-    (still awaiting approval, or already approved) are appended to it and are NOT counted
-    as tracked. The newest request for each username is the one that is kept."""
     ranked: dict[tuple[int, int], Tracked] = {}
     legacy: dict[tuple[int, str], Tracked] = {}
-    seen: set[tuple[str, bool]] = set()
     scanned = 0
     async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
         scanned += 1
         if message.author.id != bot_id or not message.embeds:
             continue
         embed = message.embeds[0]
-        text = (embed.description or "") + "".join(f.value or "" for f in embed.fields)
-        state = _request_state(text)
-        awaiting = state is None and duplicates is not None and STATUS_NOT_RANKED in text
-        if state is None and not awaiting:
+        state = _request_state(_embed_text(embed))
+        if state is None:
             continue
         for row in message.components:
             for component in getattr(row, "children", ()):
@@ -532,14 +536,6 @@ async def read_ranked_requests(
                 if not match:
                     continue
                 discord_id, ref = int(match.group(1)), match.group(2)
-                if duplicates is not None and state != "deranked":
-                    ident = ((embed_roblox_name(embed) or ref).lower(), awaiting)
-                    if ident in seen:
-                        duplicates.append(message)
-                        continue
-                    seen.add(ident)
-                if awaiting:
-                    continue
                 tracked = Tracked(message.id, state, embed_roblox_name(embed) or ref)
                 if ref.isdigit():
                     ranked.setdefault((discord_id, int(ref)), tracked)
@@ -551,16 +547,12 @@ async def read_ranked_requests(
 async def find_pending_request(
     channel: discord.TextChannel, bot_id: int, roblox_id: int | None, roblox_name: str
 ) -> discord.Message | None:
-    """The newest request in the review channel for this Roblox account that is still
-    awaiting approval (status "Not ranked"). Approved/deranked requests from the past are
-    ignored, so someone who boosts again later can request again. Stops at the first hit."""
     wanted_name = roblox_name.lower()
     async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
         if message.author.id != bot_id or not message.embeds:
             continue
         embed = message.embeds[0]
-        text = (embed.description or "") + "".join(f.value or "" for f in embed.fields)
-        if STATUS_NOT_RANKED not in text:
+        if STATUS_NOT_RANKED not in _embed_text(embed):
             continue
         for row in message.components:
             for component in getattr(row, "children", ()):
@@ -599,8 +591,6 @@ class ReviewChannelUnavailable(Exception):
 
 
 def read_legacy_users() -> tuple[str, str | None]:
-    """Read the users file (old boosters from the thread). Returns (text, note) where note
-    explains why the file couldn't be used. Blocking, so call it with asyncio.to_thread."""
     if not LEGACY_USERS_FILE:
         return "", None
     path = Path(LEGACY_USERS_FILE)
@@ -620,35 +610,30 @@ def read_legacy_users() -> tuple[str, str | None]:
         return "", f"{path.name} couldn't be read."
 
 
-async def booster_ids(max_age: float) -> frozenset[int]:
-    """Roblox user IDs currently in the booster role(s); reuses the cache if it is fresh."""
+async def _ensure_booster_cache(max_age: float) -> None:
     async with _booster_lock:
         if time.monotonic() - _booster_cache["at"] >= max_age:
             async with _new_session() as session:
                 _, users = await fetch_role_users(session)
             store_booster_cache(users)
-        return _booster_cache["ids"]
+
+
+async def booster_ids(max_age: float) -> frozenset[int]:
+    await _ensure_booster_cache(max_age)
+    return _booster_cache["ids"]
+
+
+async def booster_roster(max_age: float) -> dict[int, str]:
+    await _ensure_booster_cache(max_age)
+    return dict(_booster_cache["names"])
 
 
 async def deranked_now(
     guild: discord.Guild, items: list[Candidate], max_age: float
 ) -> list[Candidate]:
-    """The listed people who have since been removed from the Roblox booster role (and
-    haven't regained the Discord booster role)."""
     ids = await booster_ids(max_age)
     await ensure_members_loaded(guild)
     return [c for c in items if c.roblox_id not in ids and not _is_boosting(guild, c.discord_id)]
-
-
-async def booster_roster(max_age: float) -> dict[int, str]:
-    """Roblox user ID -> username for everyone currently in the booster role(s); reuses the
-    cache if it is fresh."""
-    async with _booster_lock:
-        if time.monotonic() - _booster_cache["at"] >= max_age:
-            async with _new_session() as session:
-                _, users = await fetch_role_users(session)
-            store_booster_cache(users)
-        return dict(_booster_cache["names"])
 
 
 REQUESTS_CACHE_TTL = 30.0
@@ -663,8 +648,6 @@ _requests_cache: dict[str, Any] = {
 async def cached_requests(
     channel: discord.TextChannel, bot_id: int
 ) -> tuple[dict[tuple[int, int], Tracked], dict[tuple[int, str], Tracked]]:
-    """read_ranked_requests with a short cache, so several boosters losing the role at once
-    don't each trigger a full history scan."""
     if (
         _requests_cache["channel"] == channel.id
         and time.monotonic() - _requests_cache["at"] < REQUESTS_CACHE_TTL
@@ -677,26 +660,7 @@ async def cached_requests(
     return ranked, legacy
 
 
-async def delete_duplicate_requests(messages: list[discord.Message]) -> int:
-    """Delete the older repeat request messages found by read_ranked_requests. Returns how
-    many are now gone."""
-    removed = 0
-    for message in messages:
-        try:
-            await message.delete()
-            removed += 1
-        except discord.NotFound:
-            removed += 1
-        except discord.HTTPException:
-            logger.warning("Could not delete duplicate request %s", message.id, exc_info=True)
-    if removed:
-        _requests_cache["at"] = float("-inf")  # the cached scan is out of date now
-    return removed
-
-
 def install_member_update_hook(client: discord.Client, handler: Any) -> None:
-    """discord.Client only keeps one on_member_update handler, so wrap the existing one
-    instead of replacing it."""
     previous = getattr(client, "on_member_update", None)
 
     async def on_member_update(before: discord.Member, after: discord.Member) -> None:
@@ -713,7 +677,6 @@ def install_member_update_hook(client: discord.Client, handler: Any) -> None:
     client.event(on_member_update)
 
 
-# (discord_id, roblox_id) -> (channel_id, message_id) of a notification still waiting for a derank
 _notified: dict[tuple[int, int], tuple[int, int]] = {}
 _derank_busy: set[int] = set()
 _windows: dict[int, Window] = {}
@@ -727,6 +690,20 @@ def store_window(message_id: int, window: Window) -> None:
     while len(_windows) >= WINDOW_MAX:
         del _windows[next(iter(_windows))]
     _windows[message_id] = window
+
+
+def get_window(message_id: int) -> Window | None:
+    window = _windows.get(message_id)
+    if window is not None and time.monotonic() - window.at > WINDOW_TTL:
+        del _windows[message_id]
+        return None
+    return window
+
+
+def drop_from_windows(items: list[Candidate]) -> None:
+    gone = {(i.discord_id, i.roblox_id) for i in items}
+    for window in _windows.values():
+        window.items = [c for c in window.items if (c.discord_id, c.roblox_id) not in gone]
 
 
 def setup_fetch_rank(
@@ -754,19 +731,12 @@ def setup_fetch_rank(
         notes: list[str] = []
 
         if isinstance(review_channel, discord.TextChannel):
-            duplicates: list[discord.Message] = []
-            ranked, legacy, truncated = await read_ranked_requests(
-                review_channel, bot_id(), duplicates
-            )
+            ranked, legacy, truncated = await read_ranked_requests(review_channel, bot_id())
             if truncated:
                 notes.append(
                     f"Only the newest {RANKED_HISTORY_LIMIT} review-channel messages were read; "
                     "older requests aren't tracked."
                 )
-            if duplicates:
-                removed = await delete_duplicate_requests(duplicates)
-                if removed:
-                    notes.append(f"Removed {removed} duplicate request message(s).")
         else:
             if not legacy_text:
                 raise ReviewChannelUnavailable
@@ -810,7 +780,6 @@ def setup_fetch_rank(
             if tracked.state == "deranked":
                 continue
             if roblox_id in listed_roblox:
-                # The same Roblox account listed twice (duplicate requests); count it once.
                 continue
             tracked_count += 1
             listed_roblox.add(roblox_id)
@@ -829,8 +798,6 @@ def setup_fetch_rank(
                 cleared += 1
         from_requests = tracked_count
 
-        # Old boosters from the users file. Anyone already tracked through a button request
-        # is skipped here so they aren't counted twice.
         manual: list[tuple[str, int]] = []
         from_file = 0
         if legacy_text:
@@ -871,7 +838,6 @@ def setup_fetch_rank(
         )
 
     async def mark_deranked(guild: discord.Guild, items: list[Candidate], staff_id: int) -> int:
-        """Mark the approval messages Deranked. Returns how many couldn't be updated."""
         channel = guild.get_channel(BOOSTER_RANK) if BOOSTER_RANK else None
         marked = [c for c in items if c.message_id is not None]
         if not marked:
@@ -922,9 +888,6 @@ def setup_fetch_rank(
     async def tracked_ranked_accounts(
         guild: discord.Guild, discord_id: int
     ) -> list[tuple[int, str, int]]:
-        """The member's tracked Roblox accounts (button requests and the users file) that are
-        still in the booster role. Returns (roblox_id, roblox_name, approval_message_id), where
-        the message ID is 0 for accounts that only come from the users file."""
         roster = await booster_roster(30.0)
         if not roster:
             return []
@@ -971,8 +934,6 @@ def setup_fetch_rank(
         approval_id: int = 0,
         fallback: discord.Message | None = None,
     ) -> None:
-        """Mark a notification as deranked and disable its button. Uses the tracked message
-        when known, otherwise the message that was clicked."""
         ref = _notified.pop(key, None)
         message = fallback
         if ref is not None:
@@ -997,18 +958,11 @@ def setup_fetch_rank(
             logger.warning("Could not update derank notification %s", message.id, exc_info=True)
 
     async def close_notifications(items: list[Candidate], staff_id: int) -> None:
-        """Called after roleshifts are logged elsewhere, so open notifications don't stay
-        'waiting' and can't be logged a second time."""
         for item in items:
             await close_notification(
                 (item.discord_id, item.roblox_id), staff_id, item.message_id or 0
             )
-        for window in _windows.values():
-            window.items = [
-                c
-                for c in window.items
-                if (c.discord_id, c.roblox_id) not in {(i.discord_id, i.roblox_id) for i in items}
-            ]
+        drop_from_windows(items)
 
     class ConfirmDerankView(discord.ui.View):
         def __init__(
@@ -1026,6 +980,7 @@ def setup_fetch_rank(
             self.roblox_id = roblox_id
             self.roblox_name = roblox_name
             self.approval_id = approval_id
+            self.used = False
 
         @discord.ui.button(label="Yes", style=discord.ButtonStyle.success)
         async def yes(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -1040,6 +995,11 @@ def setup_fetch_rank(
                     content="Use this button inside the server.", view=None
                 )
                 return
+            if self.used:
+                await interaction.response.send_message(
+                    "This roleshift is already being processed.", ephemeral=True
+                )
+                return
             if roleshift_lock.locked():
                 await interaction.response.edit_message(
                     content="Roleshifts are already being processed. Please try again shortly.",
@@ -1047,6 +1007,7 @@ def setup_fetch_rank(
                 )
                 return
 
+            self.used = True
             await interaction.response.defer()
             none = discord.AllowedMentions.none()
             async with roleshift_lock:
@@ -1057,6 +1018,18 @@ def setup_fetch_rank(
                         view=None,
                     )
                     return
+
+                try:
+                    fresh = await self.message.channel.fetch_message(self.message.id)
+                    if fresh.embeds and STATUS_DERANKED in (fresh.embeds[0].description or ""):
+                        await interaction.edit_original_response(
+                            content="This member is already marked as deranked, so nothing was logged.",
+                            view=None,
+                        )
+                        return
+                except discord.HTTPException:
+                    pass
+
                 candidate = Candidate(
                     self.user_id, self.roblox_id, self.roblox_name, self.approval_id or None
                 )
@@ -1096,12 +1069,7 @@ def setup_fetch_rank(
                     self.approval_id,
                     fallback=self.message,
                 )
-                for window in _windows.values():
-                    window.items = [
-                        c
-                        for c in window.items
-                        if (c.discord_id, c.roblox_id) != (self.user_id, self.roblox_id)
-                    ]
+                drop_from_windows(items)
                 note = "\nThe original request message couldn't be marked as deranked." if failed else ""
                 await interaction.edit_original_response(
                     content=(
@@ -1130,7 +1098,7 @@ def setup_fetch_rank(
             super().__init__(
                 discord.ui.Button(
                     label="Deranked" if disabled else "Mark as deranked",
-                    style=discord.ButtonStyle.success,
+                    style=discord.ButtonStyle.danger,
                     custom_id=f"{DERANK_BUTTON_ID}:{user_id}:{roblox_id}:{approval_id}",
                     disabled=disabled,
                 )
@@ -1264,7 +1232,7 @@ def setup_fetch_rank(
 
                 embed = discord.Embed(
                     description=(
-                        f"## {after.mention} · `{roblox_name}` · [Profile]({profile_url(roblox_id)})\n"
+                        f"## {after.mention} · `{roblox_name}`\n"
                         f"{STATUS_WAITING}"
                     ),
                     colour=configured_colour(manager),
@@ -1284,6 +1252,8 @@ def setup_fetch_rank(
                     )
                     continue
                 _notified[key] = (channel.id, sent.id)
+                while len(_notified) > NOTIFIED_MAX:
+                    del _notified[next(iter(_notified))]
 
     def window_embed(window: Window, ready: int) -> discord.Embed:
         embed = window.embed.copy()
@@ -1298,6 +1268,7 @@ def setup_fetch_rank(
         def __init__(self, window_id: int) -> None:
             super().__init__(timeout=900)
             self.window_id = window_id
+            self.used = False
 
         @discord.ui.button(
             label="Confirm",
@@ -1313,10 +1284,15 @@ def setup_fetch_rank(
                 )
                 return
             guild = interaction.guild
-            window = _windows.get(self.window_id)
+            window = get_window(self.window_id)
             if guild is None or window is None:
                 await interaction.response.edit_message(
                     content="This list has expired. Run `/fetch_rank` again.", view=None
+                )
+                return
+            if self.used:
+                await interaction.response.send_message(
+                    "This roleshift is already being processed.", ephemeral=True
                 )
                 return
             message_content = interaction.message.content if interaction.message else ""
@@ -1329,6 +1305,7 @@ def setup_fetch_rank(
                 )
                 return
 
+            self.used = True
             await interaction.response.defer()
             async with roleshift_lock:
                 channel = await get_roleshift_channel(guild)
@@ -1362,24 +1339,30 @@ def setup_fetch_rank(
                     )
                     return
 
-                messages = pack_roleshift_messages(
+                groups = pack_roleshift_groups(
                     [(c.discord_id, c.name) for c in items], interaction.user.id
                 )
-                sent = 0
+                sent_messages = 0
+                sent_items = 0
                 try:
-                    for content in messages:
+                    for content, count in groups:
                         await channel.send(
                             content,
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
-                        sent += 1
+                        sent_messages += 1
+                        sent_items += count
                 except (discord.Forbidden, discord.HTTPException):
                     logger.exception("Could not send roleshift logs to the roleshift channel")
+                    if sent_items:
+                        done = items[:sent_items]
+                        await mark_deranked(guild, done, interaction.user.id)
+                        await close_notifications(done, interaction.user.id)
                     await interaction.edit_original_response(
                         content=(
-                            f"I could only send {sent} of {len(messages)} roleshift log message(s). "
-                            "Some entries may not have been logged; check the roleshift channel "
-                            "before trying again."
+                            f"I could only send {sent_messages} of {len(groups)} roleshift log message(s). "
+                            f"{sent_items} member(s) were logged and marked; the rest were not. "
+                            "Check the roleshift channel before trying again."
                         ),
                         view=None,
                     )
@@ -1387,10 +1370,6 @@ def setup_fetch_rank(
 
                 failed = await mark_deranked(guild, items, interaction.user.id)
                 await close_notifications(items, interaction.user.id)
-                logged = {(c.discord_id, c.roblox_id) for c in items}
-                window.items = [
-                    c for c in window.items if (c.discord_id, c.roblox_id) not in logged
-                ]
                 note = (
                     f"\n{failed} request message(s) couldn't be marked as deranked."
                     if failed
@@ -1444,7 +1423,7 @@ def setup_fetch_rank(
                 await reply(interaction, "Run this button inside the server.")
                 return
             message = interaction.message
-            window = _windows.get(message.id) if message else None
+            window = get_window(message.id) if message else None
             if window is None or message is None:
                 await reply(interaction, "This list has expired. Run `/fetch_rank` again.")
                 return
@@ -1490,14 +1469,12 @@ def setup_fetch_rank(
                 )
 
     async def watch_window(interaction: discord.Interaction, message_id: int) -> None:
-        """Re-check Roblox every minute while the message can still be edited, and unlock
-        the button as soon as someone on the list has been deranked."""
         deadline = time.monotonic() + WATCH_DURATION
         shown = 0
         try:
             while time.monotonic() + WATCH_INTERVAL < deadline:
                 await asyncio.sleep(WATCH_INTERVAL)
-                window = _windows.get(message_id)
+                window = get_window(message_id)
                 guild = interaction.guild
                 if window is None or guild is None or not window.items:
                     return
@@ -1518,9 +1495,7 @@ def setup_fetch_rank(
                         return
                 if shown and shown >= len(window.items):
                     return
-            # The message is about to become uneditable. Leave the button usable so a click
-            # (which re-checks Roblox live) still works afterwards.
-            window = _windows.get(message_id)
+            window = get_window(message_id)
             if window is not None and window.items and shown == 0:
                 try:
                     await interaction.edit_original_response(view=RoleshiftView(enabled=True))
@@ -1669,7 +1644,6 @@ def setup_fetch_rank(
 
     client_key = id(client)
     if client_key not in _registered_fetch_clients:
-        # Lets a click on an older list reply "expired" instead of "interaction failed".
         client.add_view(RoleshiftView())
         client.add_dynamic_items(MarkDerankedButton)
         install_member_update_hook(client, on_booster_role_lost)
@@ -1682,7 +1656,7 @@ _registered_clients: set[int] = set()
 _prompt_messages: dict[int, int] = {}
 _busy: set[int] = set()
 _submit_times: dict[int, float] = {}
-_submit_lock = asyncio.Lock()  # one request is checked + posted at a time, so two can't slip past the duplicate check
+_submit_lock = asyncio.Lock()
 
 _STATUS_RE = re.compile(r"\*\*Status:\*\*.*$", re.M)
 _NAME_IN_CODE_RE = re.compile(r"`([A-Za-z0-9_]{3,20})`")
@@ -1710,9 +1684,6 @@ def embed_roblox_name(embed: discord.Embed) -> str | None:
 
 
 def _has_request_button(components: Any) -> bool:
-    """True if any component (including ones nested in containers/rows) is the
-    'Request rank' button. Lets the old embed prompt and the new Components V2
-    prompt both be recognised."""
     for component in components or ():
         if getattr(component, "custom_id", None) == REQUEST_BUTTON_ID:
             return True
@@ -1744,7 +1715,6 @@ def setup_booster_user_prompt(
         return client.user.id if client.user else 0
 
     def lacks_booster_role(user: discord.User | discord.Member) -> bool:
-        # Main staff and the bot owner may always request a rank.
         return (
             bool(BOOSTER_ID)
             and isinstance(user, discord.Member)
@@ -1801,9 +1771,6 @@ def setup_booster_user_prompt(
             return False
 
     class ConfirmRemoveRequestView(discord.ui.View):
-        """Shown when a request's user is no longer in the group: lets staff delete the
-        request message from the review channel."""
-
         def __init__(self, *, message: discord.Message) -> None:
             super().__init__(timeout=300)
             self.message = message
@@ -1819,7 +1786,7 @@ def setup_booster_user_prompt(
             try:
                 await self.message.delete()
             except discord.NotFound:
-                pass  # already gone
+                pass
             except discord.HTTPException:
                 logger.exception("Could not delete booster request message %s", self.message.id)
                 await interaction.edit_original_response(
@@ -1827,7 +1794,7 @@ def setup_booster_user_prompt(
                     view=None,
                 )
                 return
-            _requests_cache["at"] = float("-inf")  # the cached scan is out of date now
+            _requests_cache["at"] = float("-inf")
             await interaction.edit_original_response(content="Request removed.", view=None)
 
         @discord.ui.button(label="No", style=discord.ButtonStyle.danger)
@@ -1887,6 +1854,11 @@ def setup_booster_user_prompt(
                 await interaction.followup.send("This request has no embed to update.", ephemeral=True)
                 return
             embed = message.embeds[0].copy()
+            if _request_state(_embed_text(embed)) is not None:
+                await interaction.followup.send(
+                    "This request has already been reviewed.", ephemeral=True
+                )
+                return
             roblox_name = embed_roblox_name(embed) or (None if self.ref.isdigit() else self.ref)
             shown_name = f"`{roblox_name}`" if roblox_name else "That user"
 
@@ -1916,7 +1888,6 @@ def setup_booster_user_prompt(
             if status != "ranked":
                 reason = "is not in the group" if status == "none" else "is not ranked in the group"
                 if status == "none":
-                    # They left the group after requesting: offer to delete the stale request.
                     await interaction.followup.send(
                         f"{shown_name} {reason}.\n**Remove request?**",
                         view=ConfirmRemoveRequestView(message=message),
@@ -1946,6 +1917,7 @@ def setup_booster_user_prompt(
                 )
                 return
 
+            _requests_cache["at"] = float("-inf")
             notified = await notify_ranked(interaction, self.user_id, roblox_name)
             note = "" if notified else " I couldn't notify the user."
             await interaction.followup.send(f"Marked as ranked.{note}", ephemeral=True)
@@ -1982,6 +1954,11 @@ def setup_booster_user_prompt(
                 )
                 return
 
+            channel = text_channel(interaction.guild, BOOSTER_RANK)
+            if channel is None:
+                await reply(interaction, "Rank requests are currently unavailable.")
+                return
+
             now = time.monotonic()
             wait = SUBMIT_COOLDOWN - (now - _submit_times.get(interaction.user.id, float("-inf")))
             if wait > 0:
@@ -1990,17 +1967,12 @@ def setup_booster_user_prompt(
                     f"Please wait {int(wait) + 1} seconds before submitting another request.",
                 )
                 return
-            if len(_submit_times) > 500:
+            if len(_submit_times) > SUBMIT_TIMES_MAX:
                 for user_id in [
                     uid for uid, at in _submit_times.items() if now - at >= SUBMIT_COOLDOWN
                 ]:
                     del _submit_times[user_id]
             _submit_times[interaction.user.id] = now
-
-            channel = text_channel(interaction.guild, BOOSTER_RANK)
-            if channel is None:
-                await reply(interaction, "Rank requests are currently unavailable.")
-                return
 
             await interaction.response.defer(ephemeral=True)
 
@@ -2039,10 +2011,9 @@ def setup_booster_user_prompt(
 
             user_obj = interaction.user
             timestamp = int(discord.utils.utcnow().timestamp())
-            profile_part = f" · [Profile]({profile_url(roblox_id)})" if roblox_id else ""
             embed = discord.Embed(
                 description=(
-                    f"## Roblox username: `{roblox_name}`{profile_part}\n"
+                    f"## Roblox username: `{roblox_name}`\n"
                     f"**Submitted by:** {user_obj.mention} · <t:{timestamp}:R>\n"
                     f"{STATUS_NOT_RANKED}"
                 ),
@@ -2053,8 +2024,6 @@ def setup_booster_user_prompt(
                 embed.set_thumbnail(url=avatar_url)
 
             async with _submit_lock:
-                # Only one request per Roblox account may be awaiting approval at a time.
-                # Past approved/deranked requests don't count, so re-boosting is still allowed.
                 try:
                     existing = await find_pending_request(
                         channel, bot_id(), roblox_id, roblox_name
@@ -2085,11 +2054,10 @@ def setup_booster_user_prompt(
                     )
                     return
 
+            _requests_cache["at"] = float("-inf")
             await reply(interaction, "Your rank request has been sent to staff.")
 
     class PromptView(discord.ui.LayoutView):
-        """Components V2 prompt: heading, separators, instructions, group link, button."""
-
         def __init__(self) -> None:
             super().__init__(timeout=None)
 
@@ -2146,7 +2114,6 @@ def setup_booster_user_prompt(
             async for old in channel.history(limit=50):
                 if client.user is None or old.author.id != client.user.id:
                     continue
-                # Matches both the old embed prompt and the Components V2 prompt.
                 if any(
                     embed.title == PROMPT_TITLE for embed in old.embeds
                 ) or _has_request_button(old.components):
