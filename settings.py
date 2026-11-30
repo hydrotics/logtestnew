@@ -27,6 +27,7 @@ CONFIG_PATH = Path(
 )
 _HEX_COLOUR_RE = re.compile(r"#?[0-9a-fA-F]{6}")
 _ANY_TYPE_KEYS = {("roblox_group", "group_role")}
+_GAME_BAN_ROLE_LIST_KEYS = {"remote_ban_access", "fetch_ban_access"}
 
 
 def _is_colour_key(section: str, key: str) -> bool:
@@ -36,7 +37,15 @@ def _is_colour_key(section: str, key: str) -> bool:
 def _check_value(section: str, key: str, value: Any) -> None:
     """Raise a clear error for a value that can't be used."""
     problem: str | None = None
-    if (section, key) in _ANY_TYPE_KEYS:
+    if key in _GAME_BAN_ROLE_LIST_KEYS and section == "game_ban":
+        if not isinstance(value, list) or any(
+            isinstance(role_id, bool)
+            or not isinstance(role_id, int)
+            or role_id <= 0
+            for role_id in value
+        ):
+            problem = "must be a list of positive Discord role IDs"
+    elif (section, key) in _ANY_TYPE_KEYS:
         if isinstance(value, bool) or not isinstance(value, (str, int, list)):
             problem = "must be a number, text, or a list"
     elif _is_colour_key(section, key):
@@ -51,7 +60,9 @@ def _check_value(section: str, key: str, value: Any) -> None:
     elif isinstance(value, bool) or not isinstance(value, (str, int, float, list)):
         problem = "must be text, a number, or a list"
     if problem:
-        raise RuntimeError(f"config.json defaults.{section}.{key} {problem} (got {value!r}).")
+        raise RuntimeError(
+            f"config.json defaults.{section}.{key} {problem} (got {value!r})."
+        )
 
 
 def _load_config() -> dict[str, dict[str, Any]]:
@@ -89,8 +100,74 @@ DEFAULT_EMBED_COLOUR = int(CONFIG["colours"]["fallback_embed"])
 
 DEFAULT_SETTINGS = {
     name: dict(CONFIG[name])
-    for name in ("main", "forum", "creation", "booster", "booster_group_rank")
+    for name in (
+        "main",
+        "forum",
+        "creation",
+        "booster",
+        "booster_group_rank",
+        "game_ban",
+    )
 }
+
+BOT_SETTINGS = CONFIG["bot"]
+
+
+def _build_runtime_defaults() -> dict[str, int | str | bool]:
+    """Read and validate the settings consumed during bot startup."""
+    try:
+        group_name = str(CONFIG["booster_group_rank"]["group_name"]).strip()
+        roleshift_from = str(CONFIG["booster_group_rank"]["roleshift_from"]).strip()
+        roleshift_to = str(CONFIG["booster_group_rank"]["roleshift_to"]).strip()
+        embed_colour_value = int(CONFIG["main"]["embed_colour"])
+
+        if not group_name or not roleshift_from or not roleshift_to:
+            raise ValueError("booster_group_rank text values cannot be blank")
+        if not 0 <= embed_colour_value <= 0xFFFFFF:
+            raise ValueError("main.embed_colour must be a six-digit hex colour")
+
+        return {
+            "forum_channel_id": int(CONFIG["forum"]["forum_channel_id"]),
+            "staff_role_id": int(CONFIG["main"]["staff_role_id"]),
+            "forum_manager_role_id": int(CONFIG["forum"]["forum_manager_role_id"]),
+            "target_role_id": int(CONFIG["forum"]["target_role_id"]),
+            "guild_id": int(CONFIG["forum"]["guild_id"]),
+            "creation_prompt_channel_id": int(
+                CONFIG["creation"]["creation_prompt_channel_id"]
+            ),
+            "creation_approve_channel_id": int(
+                CONFIG["creation"]["creation_approve_channel_id"]
+            ),
+            "booster_role_id": int(CONFIG["booster"]["booster_role_id"]),
+            "staff_team_role_id": int(CONFIG["booster"]["staff_team_role_id"]),
+            "reveal_archive_channel_id": int(
+                CONFIG["booster"]["reveal_archive_channel_id"]
+            ),
+            "group_rank_booster_role_id": int(
+                CONFIG["booster_group_rank"]["booster_role_id"]
+            ),
+            "group_rank_username_channel_id": int(
+                CONFIG["booster_group_rank"]["username_channel_id"]
+            ),
+            "group_rank_channel_id": int(
+                CONFIG["booster_group_rank"]["booster_rank_channel_id"]
+            ),
+            "roleshift_channel_id": int(
+                CONFIG["booster_group_rank"]["roleshift_channel_id"]
+            ),
+            "group_name": group_name,
+            "roleshift_from": roleshift_from,
+            "roleshift_to": roleshift_to,
+            "embed_colour_value": embed_colour_value,
+            "auto_create_enabled": bool(CONFIG["forum"]["auto_create_enabled"]),
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"{CONFIG_PATH} contains a missing or invalid startup setting: {exc}"
+        ) from exc
+
+
+DEFAULT_RUNTIME_SETTINGS = _build_runtime_defaults()
 
 
 def is_main_staff_or_owner(user: Any, *, manager: Any, owner_id: int) -> bool:
@@ -141,14 +218,10 @@ def build_settings_command(
         return _has_role(user, int(getattr(manager, "forum_manager_role_id", 0) or 0))
 
     def can_use_general_settings(user: Any) -> bool:
-        return (
-            user.id == owner_id or is_main_staff(user) or is_booster_staff(user)
-        )
+        return user.id == owner_id or is_main_staff(user) or is_booster_staff(user)
 
     def can_use_forum_config(user: Any) -> bool:
-        return (
-            user.id == owner_id or is_forum_manager(user) or is_booster_staff(user)
-        )
+        return user.id == owner_id or is_forum_manager(user)
 
     def can_use_settings(user: Any) -> bool:
         return can_use_general_settings(user) or can_use_forum_config(user)
@@ -160,7 +233,6 @@ def build_settings_command(
         return is_main_staff_or_owner(user, manager=manager, owner_id=owner_id)
 
     def can_manage_game_ban(user: Any) -> bool:
-        # Bot owner only. No role, staff team or manager can ever change these.
         return getattr(user, "id", None) == owner_id
 
     async def validate_submit_context(
@@ -188,9 +260,7 @@ def build_settings_command(
     class MainConfigModal(discord.ui.Modal, title="Main Config"):
         staff_role = discord.ui.Label(
             text="Staff role",
-            description=(
-                "Can run all commands except booster commands. Blank = owner only."
-            ),
+            description="Can run all commands except booster commands.",
             component=discord.ui.RoleSelect(
                 placeholder="Select a staff role (optional)",
                 min_values=0,
@@ -238,7 +308,7 @@ def build_settings_command(
                 await reply(
                     interaction,
                     "The @everyone role cannot be used as the staff role. "
-                    "Choose a specific staff role or leave it blank for owner-only access.",
+                    "Choose a specific staff role or leave it blank.",
                 )
                 return
             if staff_role_id and guild.get_role(staff_role_id) is None:
@@ -269,9 +339,7 @@ def build_settings_command(
                 )
                 return
 
-            staff_text = (
-                f"<@&{staff_role_id}>" if staff_role_id else "not set (owner-only access)"
-            )
+            staff_text = f"<@&{staff_role_id}>" if staff_role_id else "not set"
             await reply(
                 interaction,
                 "**Main settings saved.**\n"
@@ -330,7 +398,7 @@ def build_settings_command(
 
         forum_manager_role = discord.ui.Label(
             text="Forum manager role",
-            description="Can use forum commands and this section. Blank = owner only.",
+            description="Can use forum commands and this section.",
             component=discord.ui.RoleSelect(
                 placeholder="Select the forum manager role (optional)",
                 min_values=0,
@@ -419,7 +487,7 @@ def build_settings_command(
                 await reply(
                     interaction,
                     "The @everyone role cannot be used as the forum manager role. "
-                    "Choose a specific role or leave it blank for owner-only access.",
+                    "Choose a specific staff role or leave it blank.",
                 )
                 return
             if forum_manager_role_id and guild.get_role(forum_manager_role_id) is None:
@@ -458,11 +526,7 @@ def build_settings_command(
                 return
 
             target_text = f"<@&{target_role_id}>" if target_role_id else "not set"
-            manager_text = (
-                f"<@&{forum_manager_role_id}>"
-                if forum_manager_role_id
-                else "not set (owner-only access)"
-            )
+            manager_text = f"<@&{forum_manager_role_id}>" if forum_manager_role_id else "not set"
             await reply(
                 interaction,
                 "**Forum settings saved.**\n"
@@ -673,9 +737,7 @@ def build_settings_command(
                     )
                     return
 
-            previous_booster_role_id, previous_staff_team_role_id, previous_archive_channel_id = (
-                get_booster_settings()
-            )
+            _, previous_staff_team_role_id, _ = get_booster_settings()
 
             try:
                 apply_booster_settings(
@@ -692,9 +754,7 @@ def build_settings_command(
                 return
 
             booster_text = f"<@&{booster_role_id}>" if booster_role_id else "not set"
-            staff_text = (
-                f"<@&{staff_team_role_id}>" if staff_team_role_id else "not set"
-            )
+            staff_text = f"<@&{staff_team_role_id}>" if staff_team_role_id else "not set"
             archive_text = f"<#{archive_channel_id}>" if archive_channel_id else "not set"
             message = (
                 "**Booster settings saved.**\n"
@@ -906,37 +966,71 @@ def build_settings_command(
     class GameBanConfigModal(discord.ui.Modal, title="Game Ban Config"):
         remote_ban_roles = discord.ui.Label(
             text="Roles for /remote_ban",
-            description="Can ban players in game. Blank = owner only.",
+            description="Roles allowed to use the /remote_ban command.",
             component=discord.ui.RoleSelect(
                 placeholder="Select roles that can use /remote_ban",
                 min_values=0,
-                max_values=5,
+                max_values=25,
                 required=False,
             ),
         )
         fetch_ban_roles = discord.ui.Label(
             text="Roles for /fetch_ban",
-            description="Can look up player bans. Blank = owner only.",
+            description="Roles allowed to use the /fetch_ban command.",
             component=discord.ui.RoleSelect(
                 placeholder="Select roles that can use /fetch_ban",
                 min_values=0,
-                max_values=5,
+                max_values=25,
                 required=False,
             ),
         )
 
         def __init__(self) -> None:
             super().__init__(timeout=UI_TIMEOUT)
-            remote_ids, fetch_ids = get_game_ban_settings()
+
+            try:
+                runtime_remote_ids, runtime_fetch_ids = get_game_ban_settings()
+            except Exception:
+                logger.exception(
+                    "Could not read the current game-ban role settings; "
+                    "using config.json defaults instead."
+                )
+                runtime_remote_ids, runtime_fetch_ids = (), ()
+
+            def normalise_role_ids(values: Any) -> list[int]:
+                role_ids: list[int] = []
+                for value in values or ():
+                    if isinstance(value, bool):
+                        continue
+                    try:
+                        role_id = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if role_id > 0 and role_id not in role_ids:
+                        role_ids.append(role_id)
+                return role_ids[:25]
+
+            configured_game_ban = CONFIG.get("game_ban", {})
+            remote_ids = normalise_role_ids(runtime_remote_ids)
+            fetch_ids = normalise_role_ids(runtime_fetch_ids)
+
+            if not remote_ids:
+                remote_ids = normalise_role_ids(
+                    configured_game_ban.get("remote_ban_access", [])
+                )
+            if not fetch_ids:
+                fetch_ids = normalise_role_ids(
+                    configured_game_ban.get("fetch_ban_access", [])
+                )
+
             self.remote_ban_roles.component.default_values = [
-                discord.Object(id=role_id) for role_id in remote_ids[:5]
+                discord.Object(id=role_id) for role_id in remote_ids
             ]
             self.fetch_ban_roles.component.default_values = [
-                discord.Object(id=role_id) for role_id in fetch_ids[:5]
+                discord.Object(id=role_id) for role_id in fetch_ids
             ]
 
         async def on_submit(self, interaction: discord.Interaction) -> None:
-            # Owner only, checked again here in case the modal is ever reached another way.
             if not can_manage_game_ban(interaction.user):
                 await reply(
                     interaction, "Only the bot owner can change game ban settings."
@@ -957,7 +1051,7 @@ def build_settings_command(
                     await reply(
                         interaction,
                         "The @everyone role cannot be used here. Choose specific roles "
-                        "or leave a list blank for owner-only access.",
+                        "or clear the list.",
                     )
                     return
                 if guild.get_role(role_id) is None:
@@ -969,6 +1063,14 @@ def build_settings_command(
 
             try:
                 apply_game_ban_settings(remote_ids, fetch_ids)
+                # Keep the in-memory config aligned with the current session.
+                # config.json remains the persistent source across restarts.
+                CONFIG.setdefault("game_ban", {})["remote_ban_access"] = list(
+                    remote_ids
+                )
+                CONFIG.setdefault("game_ban", {})["fetch_ban_access"] = list(
+                    fetch_ids
+                )
             except Exception:
                 logger.exception("Could not apply game ban settings")
                 await reply(
@@ -980,25 +1082,51 @@ def build_settings_command(
             remote_text = (
                 ", ".join(f"<@&{role_id}>" for role_id in remote_ids)
                 if remote_ids
-                else "not set (owner-only access)"
+                else "not set"
             )
             fetch_text = (
                 ", ".join(f"<@&{role_id}>" for role_id in fetch_ids)
                 if fetch_ids
-                else "not set (owner-only access)"
+                else "not set"
             )
             await reply(
                 interaction,
                 "**Game ban settings updated for this session.**\n"
                 f"/remote_ban roles: {remote_text}\n"
                 f"/fetch_ban roles: {fetch_text}\n\n"
-                "To keep these after a restart, set `game_ban.remote_ban_role_ids` and "
-                "`game_ban.fetch_ban_role_ids` in `config.json`.",
+                "To keep these after a restart, set `game_ban.remote_ban_access` and "
+                "`game_ban.fetch_ban_access` in `config.json`.",
             )
 
     class SettingsMenuView(discord.ui.View):
-        def __init__(self, *, show_game_ban: bool = False) -> None:
+        def __init__(
+            self,
+            *,
+            show_main_config: bool = True,
+            show_forum_config: bool = True,
+            show_booster_config: bool = True,
+            show_booster_group_rank: bool = True,
+            show_creation_approval: bool = True,
+            show_game_ban: bool = False,
+        ) -> None:
             super().__init__(timeout=UI_TIMEOUT)
+
+            # Remove buttons for settings sections the user cannot access.
+            if not show_main_config:
+                self.remove_item(self.main_config)
+
+            if not show_forum_config:
+                self.remove_item(self.forum_config)
+
+            if not show_booster_config:
+                self.remove_item(self.booster_config)
+
+            if not show_booster_group_rank:
+                self.remove_item(self.booster_group_rank)
+
+            if not show_creation_approval:
+                self.remove_item(self.creation_approval)
+
             # The Game ban button only exists on the owner's menu.
             if not show_game_ban:
                 self.remove_item(self.game_ban)
@@ -1141,9 +1269,18 @@ def build_settings_command(
             )
             return
 
+        view = SettingsMenuView(
+            show_main_config=can_use_general_settings(interaction.user),
+            show_forum_config=can_use_forum_config(interaction.user),
+            show_booster_config=can_use_booster_config(interaction.user),
+            show_booster_group_rank=can_manage_group_rank(interaction.user),
+            show_creation_approval=can_use_general_settings(interaction.user),
+            show_game_ban=can_manage_game_ban(interaction.user),
+        )
+
         await interaction.response.send_message(
             "Choose a configuration section:",
-            view=SettingsMenuView(show_game_ban=can_manage_game_ban(interaction.user)),
+            view=view,
             ephemeral=True,
         )
 
