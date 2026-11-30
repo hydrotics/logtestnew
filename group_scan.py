@@ -838,19 +838,8 @@ def setup_fetch_rank(
         )
 
     async def mark_deranked(guild: discord.Guild, items: list[Candidate], staff_id: int) -> int:
-        channel = guild.get_channel(BOOSTER_RANK) if BOOSTER_RANK else None
-        marked = [c for c in items if c.message_id is not None]
-        if not marked:
-            return 0
-        if not isinstance(channel, discord.TextChannel):
-            return len(marked)
-        timestamp = int(discord.utils.utcnow().timestamp())
-        status = f"{STATUS_DERANKED} by <@{staff_id}> · <t:{timestamp}:R>"
-        failed = 0
-        for item in marked:
-            if not await set_request_state(channel, item.message_id, status, DERANKED_COLOUR):
-                failed += 1
-        return failed
+        # Ranked request embeds must remain completely untouched after deranking.
+        return 0
 
     async def get_roleshift_channel(guild: discord.Guild) -> discord.abc.Messageable | None:
         if not ROLESHIFT_CHANNEL:
