@@ -35,7 +35,13 @@ from Forum_Commands.creation_prompt_command import setup_creation_prompt
 from Forum_Commands.echo_command import build_echo_commands
 from Forum_Commands.leaderboard import build_leaderboard_command
 from Forum_Commands.status_command import build_status_command
-from settings import CONFIG, DEFAULT_SETTINGS, build_settings_command
+from settings import (
+    BOT_SETTINGS,
+    CONFIG,
+    DEFAULT_RUNTIME_SETTINGS,
+    DEFAULT_SETTINGS,
+    build_settings_command,
+)
 from group_scan import (
     apply_group_rank_settings,
     get_group_rank_settings,
@@ -52,18 +58,18 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-_configured_data_dir = str(CONFIG["bot"]["database_directory"])
+_configured_data_dir = str(BOT_SETTINGS["database_directory"])
 _default_data_dir = (
     _configured_data_dir
     if _configured_data_dir and os.path.isdir(_configured_data_dir)
     else os.path.dirname(os.path.abspath(__file__))
 )
-DATABASE_PATH = os.path.join(_default_data_dir, str(CONFIG["bot"]["database_filename"]))
+DATABASE_PATH = os.path.join(_default_data_dir, str(BOT_SETTINGS["database_filename"]))
 
-FORUM_CHANNEL_ID = int(DEFAULT_SETTINGS["forum"]["forum_channel_id"])
-DISCORD_GUILD_ID = int(DEFAULT_SETTINGS["forum"]["guild_id"])
-CREATE_CONCURRENCY = int(CONFIG["bot"]["create_concurrency"])
-COMMAND_SYNC_ATTEMPTS = max(1, int(CONFIG["bot"]["command_sync_attempts"]))
+FORUM_CHANNEL_ID = DEFAULT_RUNTIME_SETTINGS["forum_channel_id"]
+DISCORD_GUILD_ID = DEFAULT_RUNTIME_SETTINGS["guild_id"]
+CREATE_CONCURRENCY = int(BOT_SETTINGS["create_concurrency"])
+COMMAND_SYNC_ATTEMPTS = max(1, int(BOT_SETTINGS["command_sync_attempts"]))
 
 try:
     owner_id_value = os.getenv("BOT_OWNER_ID", "").strip()
@@ -78,17 +84,21 @@ except ValueError as exc:
 if not DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing from .env")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+_log_level_name = str(BOT_SETTINGS.get("log_level", "INFO")).upper()
+_log_level = getattr(logging, _log_level_name, logging.INFO)
+_log_format = str(
+    BOT_SETTINGS.get(
+        "log_format", "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    )
 )
+logging.basicConfig(level=_log_level, format=_log_format)
 logger = logging.getLogger("discord-log-bot")
 
 intents = discord.Intents.default()
 intents.members = True
 
 
-FORUM_MANAGER_COMMANDS = {str(name) for name in CONFIG["bot"]["forum_manager_commands"]}
+FORUM_MANAGER_COMMANDS = {str(name) for name in BOT_SETTINGS["forum_manager_commands"]}
 # These check their own roles (set by the owner in /settings > Game ban) inside the command.
 GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban"}
 
@@ -187,7 +197,11 @@ class LogBot(discord.Client):
             intents=intents,
             http_trace=forum_pacer.trace_config,
             max_ratelimit_timeout=None,
-            activity=discord.Game(name="Superstellar: Next Generation"),
+            activity=discord.Game(
+                name=str(
+                    BOT_SETTINGS.get("activity_name", "Superstellar: Next Generation")
+                )
+            ),
         )
         self.tree = LogCommandTree(self)
         self.commands_ready = asyncio.Event()
@@ -415,7 +429,9 @@ class LogBot(discord.Client):
 
 
 def _open_database(configured_path: str) -> tuple[Database, str]:
-    fallback_path = os.path.join(tempfile.gettempdir(), "bot_data.sqlite3")
+    fallback_path = os.path.join(
+        tempfile.gettempdir(), str(BOT_SETTINGS["database_filename"])
+    )
 
     def should_fallback(exc: BaseException) -> bool:
         message = str(exc).lower()
@@ -454,62 +470,35 @@ tree = bot.tree
 database, DATABASE_PATH = _open_database(DATABASE_PATH)
 logger.info("Using SQLite database at %s", os.path.abspath(DATABASE_PATH))
 
-try:
-    default_forum_id = int(DEFAULT_SETTINGS["forum"]["forum_channel_id"])
-    default_staff_role_id = int(DEFAULT_SETTINGS["main"]["staff_role_id"])
-    default_forum_manager_role_id = int(
-        DEFAULT_SETTINGS["forum"]["forum_manager_role_id"]
-    )
-    default_target_role_id = int(DEFAULT_SETTINGS["forum"]["target_role_id"])
-    default_guild_id = int(DEFAULT_SETTINGS["forum"]["guild_id"])
-    default_creation_prompt_channel_id = int(
-        DEFAULT_SETTINGS["creation"]["creation_prompt_channel_id"]
-    )
-    default_creation_approve_channel_id = int(
-        DEFAULT_SETTINGS["creation"]["creation_approve_channel_id"]
-    )
-    default_booster_role_id = int(DEFAULT_SETTINGS["booster"]["booster_role_id"])
-    default_staff_team_role_id = int(
-        DEFAULT_SETTINGS["booster"]["staff_team_role_id"]
-    )
-    default_reveal_archive_channel_id = int(
-        DEFAULT_SETTINGS["booster"]["reveal_archive_channel_id"]
-    )
-    default_group_rank_booster_role_id = int(
-        DEFAULT_SETTINGS["booster_group_rank"]["booster_role_id"]
-    )
-    default_group_rank_username_channel_id = int(
-        DEFAULT_SETTINGS["booster_group_rank"]["username_channel_id"]
-    )
-    default_group_rank_channel_id = int(
-        DEFAULT_SETTINGS["booster_group_rank"]["booster_rank_channel_id"]
-    )
-    default_roleshift_channel_id = int(
-        DEFAULT_SETTINGS["booster_group_rank"]["roleshift_channel_id"]
-    )
-    default_group_name = str(DEFAULT_SETTINGS["booster_group_rank"]["group_name"]).strip()
-    default_roleshift_from = str(
-        DEFAULT_SETTINGS["booster_group_rank"]["roleshift_from"]
-    ).strip()
-    default_roleshift_to = str(
-        DEFAULT_SETTINGS["booster_group_rank"]["roleshift_to"]
-    ).strip()
-    if not default_group_name or not default_roleshift_from or not default_roleshift_to:
-        raise ValueError("config.json booster_group_rank text values cannot be blank")
-    default_embed_colour_raw = f"{int(DEFAULT_SETTINGS['main']['embed_colour']):06x}"
-    default_auto_create_enabled = bool(
-        DEFAULT_SETTINGS["forum"]["auto_create_enabled"]
-    )
-    if default_embed_colour_raw.startswith("#"):
-        default_embed_colour_raw = default_embed_colour_raw[1:]
-    if len(default_embed_colour_raw) != 6 or any(
-        character not in "0123456789abcdefABCDEF"
-        for character in default_embed_colour_raw
-    ):
-        raise ValueError("config.json main embed_colour must be a six-digit hex colour")
-    default_embed_colour_value = int(default_embed_colour_raw, 16)
-except (TypeError, ValueError) as exc:
-    raise RuntimeError("config.json contains an invalid setting value.") from exc
+default_forum_id = DEFAULT_RUNTIME_SETTINGS["forum_channel_id"]
+default_staff_role_id = DEFAULT_RUNTIME_SETTINGS["staff_role_id"]
+default_forum_manager_role_id = DEFAULT_RUNTIME_SETTINGS["forum_manager_role_id"]
+default_target_role_id = DEFAULT_RUNTIME_SETTINGS["target_role_id"]
+default_guild_id = DEFAULT_RUNTIME_SETTINGS["guild_id"]
+default_creation_prompt_channel_id = DEFAULT_RUNTIME_SETTINGS[
+    "creation_prompt_channel_id"
+]
+default_creation_approve_channel_id = DEFAULT_RUNTIME_SETTINGS[
+    "creation_approve_channel_id"
+]
+default_booster_role_id = DEFAULT_RUNTIME_SETTINGS["booster_role_id"]
+default_staff_team_role_id = DEFAULT_RUNTIME_SETTINGS["staff_team_role_id"]
+default_reveal_archive_channel_id = DEFAULT_RUNTIME_SETTINGS[
+    "reveal_archive_channel_id"
+]
+default_group_rank_booster_role_id = DEFAULT_RUNTIME_SETTINGS[
+    "group_rank_booster_role_id"
+]
+default_group_rank_username_channel_id = DEFAULT_RUNTIME_SETTINGS[
+    "group_rank_username_channel_id"
+]
+default_group_rank_channel_id = DEFAULT_RUNTIME_SETTINGS["group_rank_channel_id"]
+default_roleshift_channel_id = DEFAULT_RUNTIME_SETTINGS["roleshift_channel_id"]
+default_group_name = DEFAULT_RUNTIME_SETTINGS["group_name"]
+default_roleshift_from = DEFAULT_RUNTIME_SETTINGS["roleshift_from"]
+default_roleshift_to = DEFAULT_RUNTIME_SETTINGS["roleshift_to"]
+default_embed_colour_value = DEFAULT_RUNTIME_SETTINGS["embed_colour_value"]
+default_auto_create_enabled = DEFAULT_RUNTIME_SETTINGS["auto_create_enabled"]
 
 apply_group_rank_settings(
     default_group_rank_booster_role_id,
