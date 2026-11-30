@@ -12,11 +12,12 @@ import discord
 from discord import app_commands
 
 import group_scan
+from settings import CONFIG
 
 logger = logging.getLogger("discord-log-bot.leaderboard")
 
 TOP_N = 5
-DERANK_CHANNEL_ID = 1272268411145289831
+DERANK_CHANNEL_ID = int(CONFIG["derank_check"]["leaderboard_channel_id"])
 REVIEW_LOOKBACK_DAYS = 3
 PROGRESS_EDIT_INTERVAL = 15.0
 SCAN_TIMEOUT_SECONDS = 13 * 60
