@@ -30,13 +30,16 @@ SELF_PING_SECONDS = 10 * 60   # optional backup ping (only on Render)
 
 
 def _candidate_ports() -> Iterator[int]:
-    """PORT from the environment first, then nearby ports, then any free one."""
+    """Use Render's assigned port; scan nearby ports only for local runs."""
+    configured_port = os.getenv("PORT")
     try:
-        preferred = int(os.getenv("PORT", DEFAULT_PORT))
+        preferred = int(configured_port) if configured_port is not None else DEFAULT_PORT
     except ValueError:
         preferred = DEFAULT_PORT
 
     yield preferred
+    if configured_port is not None:
+        return
     for offset in range(1, PORT_SCAN_RANGE + 1):
         port = preferred + offset
         if port <= 65535:
