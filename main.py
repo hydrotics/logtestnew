@@ -12,8 +12,8 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-import create_log as create_log_module
-from create_log import Database, ForumCreatePacer, LogManager
+import Forum_Commands.create_log as create_log_module
+from Forum_Commands.create_log import Database, ForumCreatePacer, LogManager
 from render import KeepAliveServer
 
 _original_build_status_embed = create_log_module.build_status_embed
@@ -31,9 +31,9 @@ def _build_status_embed_with_global_colour(job: Any) -> discord.Embed:
 create_log_module.build_status_embed = _build_status_embed_with_global_colour
 
 from Forum_Commands.create_log_command import build_create_log_commands
-from Forum_Commands.creation_prompt_command import setup_creation_prompt
-from Forum_Commands.echo_command import build_echo_commands
-from Forum_Commands.leaderboard import build_leaderboard_command
+from Other_Commands.creation_prompt_command import setup_creation_prompt
+from Other_Commands.echo_command import build_echo_commands
+from Other_Commands.leaderboard import build_leaderboard_command
 from Forum_Commands.status_command import build_status_command
 from settings import (
     BOT_SETTINGS,
@@ -42,13 +42,13 @@ from settings import (
     DEFAULT_SETTINGS,
     build_settings_command,
 )
-from group_scan import (
+from Other_Commands.group_scan import (
     apply_group_rank_settings,
     get_group_rank_settings,
     setup_booster_user_prompt,
     setup_fetch_rank,
 )
-from GameBan_command import (
+from Other_Commands.GameBan_command import (
     apply_game_ban_settings,
     build_game_ban_commands,
     get_game_ban_settings,
