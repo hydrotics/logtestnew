@@ -1469,7 +1469,7 @@ def setup_fetch_rank(
                     return
                 try:
                     ready = len(
-                        await deranked_now(guild, window.items, max_age=WATCH_INTERVAL * 0.75)
+                        await deranked_now(guild, window.items, max_age=BOOSTER_CACHE_TTL)
                     )
                 except (RobloxError, aiohttp.ClientError, asyncio.TimeoutError):
                     continue
