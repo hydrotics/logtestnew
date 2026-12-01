@@ -7,7 +7,7 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from create_log import monitor_job_message
+from .create_log import monitor_job_message
 
 logger = logging.getLogger("discord-log-bot.create_log_command")
 
