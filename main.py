@@ -53,6 +53,11 @@ from Other_Commands.GameBan_command import (
     build_game_ban_commands,
     get_game_ban_settings,
 )
+from Other_Commands.GameUnban_command import (
+    apply_remote_unban_settings,
+    build_game_unban_command,
+    get_remote_unban_settings,
+)
 
 load_dotenv()
 
@@ -100,7 +105,7 @@ intents.members = True
 
 FORUM_MANAGER_COMMANDS = {str(name) for name in BOT_SETTINGS["forum_manager_commands"]}
 # These check their own roles (set by the owner in /settings > Game ban) inside the command.
-GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban"}
+GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban", "remote_unban"}
 
 
 class LogCommandTree(app_commands.CommandTree):
@@ -267,6 +272,7 @@ class LogBot(discord.Client):
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
         )
+        game_unban_command = build_game_unban_command(owner_id=BOT_OWNER_ID)
         leaderboard_command = build_leaderboard_command(
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
@@ -283,6 +289,8 @@ class LogBot(discord.Client):
             get_group_rank_settings=get_group_rank_settings,
             apply_game_ban_settings=apply_game_ban_settings,
             get_game_ban_settings=get_game_ban_settings,
+            apply_remote_unban_settings=apply_remote_unban_settings,
+            get_remote_unban_settings=get_remote_unban_settings,
         )
         forum_commands = (
             build_create_log_commands(manager=log_manager, owner_id=BOT_OWNER_ID),
@@ -290,6 +298,7 @@ class LogBot(discord.Client):
             fetch_rank_command,
             booster_user_prompt_command,
             *game_ban_commands,
+            game_unban_command,
             creation_prompt_command,
             leaderboard_command,
             settings_command,
