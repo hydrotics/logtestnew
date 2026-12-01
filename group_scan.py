@@ -381,6 +381,12 @@ class Tracked(NamedTuple):
     name: str
 
 
+class PendingRankRequest(NamedTuple):
+    message_id: int
+    ref: str
+    name: str
+
+
 class Candidate(NamedTuple):
     discord_id: int
     roblox_id: int
@@ -544,28 +550,147 @@ async def read_ranked_requests(
     return ranked, legacy, scanned >= RANKED_HISTORY_LIMIT
 
 
+_pending_requests_by_id: dict[int, PendingRankRequest] = {}
+_pending_request_ids_by_roblox_id: dict[int, set[int]] = {}
+_pending_request_ids_by_name: dict[str, set[int]] = {}
+_pending_request_cache_channel_id = 0
+_pending_request_cache_bot_id = 0
+_pending_request_cache_loaded = False
+_pending_request_cache_lock = asyncio.Lock()
+
+
+def _pending_request_from_message(
+    message: discord.Message,
+    bot_id: int,
+) -> PendingRankRequest | None:
+    if message.author.id != bot_id or not message.embeds:
+        return None
+    embed = message.embeds[0]
+    if STATUS_NOT_RANKED not in _embed_text(embed):
+        return None
+
+    for row in message.components:
+        for component in getattr(row, "children", ()):
+            match = _RANK_ID_RE.fullmatch(
+                getattr(component, "custom_id", "") or ""
+            )
+            if match:
+                ref = match.group(2)
+                return PendingRankRequest(
+                    message.id,
+                    ref,
+                    embed_roblox_name(embed) or ref,
+                )
+    return None
+
+
+def _discard_pending_request(message_id: int) -> None:
+    pending = _pending_requests_by_id.pop(int(message_id), None)
+    if pending is None:
+        return
+    if pending.ref.isdigit():
+        message_ids = _pending_request_ids_by_roblox_id.get(int(pending.ref))
+        if message_ids is not None:
+            message_ids.discard(pending.message_id)
+            if not message_ids:
+                _pending_request_ids_by_roblox_id.pop(int(pending.ref), None)
+    for key in {pending.ref.lower(), pending.name.lower()}:
+        message_ids = _pending_request_ids_by_name.get(key)
+        if message_ids is not None:
+            message_ids.discard(pending.message_id)
+            if not message_ids:
+                _pending_request_ids_by_name.pop(key, None)
+
+
+def _remember_pending_request(pending: PendingRankRequest) -> None:
+    _discard_pending_request(pending.message_id)
+    while len(_pending_requests_by_id) >= RANKED_HISTORY_LIMIT:
+        oldest_id = min(_pending_requests_by_id)
+        _discard_pending_request(oldest_id)
+    _pending_requests_by_id[pending.message_id] = pending
+    if pending.ref.isdigit():
+        _pending_request_ids_by_roblox_id.setdefault(
+            int(pending.ref), set()
+        ).add(pending.message_id)
+    for key in {pending.ref.lower(), pending.name.lower()}:
+        _pending_request_ids_by_name.setdefault(key, set()).add(pending.message_id)
+
+
+async def _ensure_pending_request_cache(
+    channel: discord.TextChannel,
+    bot_id: int,
+) -> None:
+    global _pending_request_cache_channel_id, _pending_request_cache_bot_id
+    global _pending_request_cache_loaded
+    if (
+        _pending_request_cache_loaded
+        and _pending_request_cache_channel_id == channel.id
+        and _pending_request_cache_bot_id == bot_id
+    ):
+        return
+
+    async with _pending_request_cache_lock:
+        if (
+            _pending_request_cache_loaded
+            and _pending_request_cache_channel_id == channel.id
+            and _pending_request_cache_bot_id == bot_id
+        ):
+            return
+
+        pending_requests: list[PendingRankRequest] = []
+        async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
+            pending = _pending_request_from_message(message, bot_id)
+            if pending is not None:
+                pending_requests.append(pending)
+
+        _pending_requests_by_id.clear()
+        _pending_request_ids_by_roblox_id.clear()
+        _pending_request_ids_by_name.clear()
+        _pending_request_cache_channel_id = channel.id
+        _pending_request_cache_bot_id = bot_id
+        for pending in pending_requests:
+            _remember_pending_request(pending)
+        _pending_request_cache_loaded = True
+
+
+async def _find_cached_pending_request(
+    channel: discord.TextChannel, bot_id: int, roblox_id: int | None, roblox_name: str
+) -> PendingRankRequest | None:
+    await _ensure_pending_request_cache(channel, bot_id)
+    wanted_name = roblox_name.lower()
+    candidate_ids: set[int] = set()
+    if roblox_id is not None:
+        candidate_ids.update(_pending_request_ids_by_roblox_id.get(roblox_id, ()))
+    candidate_ids.update(_pending_request_ids_by_name.get(wanted_name, ()))
+
+    for message_id in sorted(candidate_ids, reverse=True):
+        pending = _pending_requests_by_id.get(message_id)
+        if pending is None:
+            continue
+        if (
+            (roblox_id is not None and pending.ref == str(roblox_id))
+            or pending.ref.lower() == wanted_name
+            or pending.name.lower() == wanted_name
+        ):
+            return pending
+    return None
+
+
 async def find_pending_request(
     channel: discord.TextChannel, bot_id: int, roblox_id: int | None, roblox_name: str
 ) -> discord.Message | None:
-    wanted_name = roblox_name.lower()
-    async for message in channel.history(limit=RANKED_HISTORY_LIMIT):
-        if message.author.id != bot_id or not message.embeds:
-            continue
-        embed = message.embeds[0]
-        if STATUS_NOT_RANKED not in _embed_text(embed):
-            continue
-        for row in message.components:
-            for component in getattr(row, "children", ()):
-                match = _RANK_ID_RE.fullmatch(getattr(component, "custom_id", "") or "")
-                if not match:
-                    continue
-                ref = match.group(2)
-                if (
-                    (roblox_id is not None and ref == str(roblox_id))
-                    or ref.lower() == wanted_name
-                    or (embed_roblox_name(embed) or "").lower() == wanted_name
-                ):
-                    return message
+    pending = await _find_cached_pending_request(
+        channel, bot_id, roblox_id, roblox_name
+    )
+    if pending is not None:
+        try:
+            message = await channel.fetch_message(pending.message_id)
+        except discord.NotFound:
+            _discard_pending_request(pending.message_id)
+            return None
+        if _pending_request_from_message(message, bot_id) is not None:
+            return message
+        _discard_pending_request(pending.message_id)
     return None
 
 
@@ -1783,6 +1908,7 @@ def setup_booster_user_prompt(
                     view=None,
                 )
                 return
+            _discard_pending_request(self.message.id)
             _requests_cache["at"] = float("-inf")
             await interaction.edit_original_response(content="Request removed.", view=None)
 
@@ -1906,6 +2032,7 @@ def setup_booster_user_prompt(
                 )
                 return
 
+            _discard_pending_request(message.id)
             _requests_cache["at"] = float("-inf")
             notified = await notify_ranked(interaction, self.user_id, roblox_name)
             note = "" if notified else " I couldn't notify the user."
@@ -2014,7 +2141,7 @@ def setup_booster_user_prompt(
 
             async with _submit_lock:
                 try:
-                    existing = await find_pending_request(
+                    existing = await _find_cached_pending_request(
                         channel, bot_id(), roblox_id, roblox_name
                     )
                 except discord.HTTPException:
@@ -2031,7 +2158,7 @@ def setup_booster_user_prompt(
                     return
 
                 try:
-                    await channel.send(
+                    sent_message = await channel.send(
                         embed=embed,
                         view=rank_view(user_obj.id, str(roblox_id) if roblox_id else roblox_name),
                         allowed_mentions=discord.AllowedMentions.none(),
@@ -2042,6 +2169,10 @@ def setup_booster_user_prompt(
                         interaction, "Your request could not be sent. Please try again later."
                     )
                     return
+
+                pending = _pending_request_from_message(sent_message, bot_id())
+                if pending is not None:
+                    _remember_pending_request(pending)
 
             _requests_cache["at"] = float("-inf")
             await reply(interaction, "Your rank request has been sent to staff.")
