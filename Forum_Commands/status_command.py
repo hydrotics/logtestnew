@@ -7,7 +7,7 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from create_log import build_status_embed
+from .create_log import build_status_embed
 
 
 @dataclass(frozen=True)
