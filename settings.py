@@ -21,13 +21,19 @@ ApplyGroupRankSettings = Callable[[int, int, int, int, str, str, str], None]
 GetGroupRankSettings = Callable[[], tuple[int, int, int, int, str, str, str]]
 ApplyGameBanSettings = Callable[[list[int], list[int]], None]
 GetGameBanSettings = Callable[[], tuple[tuple[int, ...], tuple[int, ...]]]
+ApplyRemoteUnbanSettings = Callable[[list[int]], None]
+GetRemoteUnbanSettings = Callable[[], tuple[int, ...]]
 
 CONFIG_PATH = Path(
     os.getenv("BOT_CONFIG_PATH") or Path(__file__).resolve().with_name("config.json")
 )
 _HEX_COLOUR_RE = re.compile(r"#?[0-9a-fA-F]{6}")
 _ANY_TYPE_KEYS = {("roblox_group", "group_role")}
-_GAME_BAN_ROLE_LIST_KEYS = {"remote_ban_access", "fetch_ban_access"}
+_GAME_BAN_ROLE_LIST_KEYS = {
+    "remote_ban_access",
+    "fetch_ban_access",
+    "remote_unban_access",
+}
 
 
 def _is_colour_key(section: str, key: str) -> bool:
@@ -194,6 +200,8 @@ def build_settings_command(
     get_group_rank_settings: GetGroupRankSettings,
     apply_game_ban_settings: ApplyGameBanSettings,
     get_game_ban_settings: GetGameBanSettings,
+    apply_remote_unban_settings: ApplyRemoteUnbanSettings,
+    get_remote_unban_settings: GetRemoteUnbanSettings,
 ) -> app_commands.Command:
     async def reply(interaction: discord.Interaction, message: str) -> None:
         if interaction.response.is_done():
@@ -984,6 +992,16 @@ def build_settings_command(
                 required=False,
             ),
         )
+        remote_unban_roles = discord.ui.Label(
+            text="Roles for /remote_unban",
+            description="Roles allowed to use the /remote_unban command.",
+            component=discord.ui.RoleSelect(
+                placeholder="Select roles that can use /remote_unban",
+                min_values=0,
+                max_values=25,
+                required=False,
+            ),
+        )
 
         def __init__(self) -> None:
             super().__init__(timeout=UI_TIMEOUT)
@@ -996,6 +1014,15 @@ def build_settings_command(
                     "using config.json defaults instead."
                 )
                 runtime_remote_ids, runtime_fetch_ids = (), ()
+
+            try:
+                runtime_remote_unban_ids = get_remote_unban_settings()
+            except Exception:
+                logger.exception(
+                    "Could not read the current remote-unban role settings; "
+                    "using config.json defaults instead."
+                )
+                runtime_remote_unban_ids = ()
 
             def normalise_role_ids(values: Any) -> list[int]:
                 role_ids: list[int] = []
@@ -1011,8 +1038,10 @@ def build_settings_command(
                 return role_ids[:25]
 
             configured_game_ban = CONFIG.get("game_ban", {})
+
             remote_ids = normalise_role_ids(runtime_remote_ids)
             fetch_ids = normalise_role_ids(runtime_fetch_ids)
+            remote_unban_ids = normalise_role_ids(runtime_remote_unban_ids)
 
             if not remote_ids:
                 remote_ids = normalise_role_ids(
@@ -1022,12 +1051,19 @@ def build_settings_command(
                 fetch_ids = normalise_role_ids(
                     configured_game_ban.get("fetch_ban_access", [])
                 )
+            if not remote_unban_ids:
+                remote_unban_ids = normalise_role_ids(
+                    configured_game_ban.get("remote_unban_access", [])
+                )
 
             self.remote_ban_roles.component.default_values = [
                 discord.Object(id=role_id) for role_id in remote_ids
             ]
             self.fetch_ban_roles.component.default_values = [
                 discord.Object(id=role_id) for role_id in fetch_ids
+            ]
+            self.remote_unban_roles.component.default_values = [
+                discord.Object(id=role_id) for role_id in remote_unban_ids
             ]
 
         async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -1046,7 +1082,11 @@ def build_settings_command(
 
             remote_ids = [int(role.id) for role in self.remote_ban_roles.component.values]
             fetch_ids = [int(role.id) for role in self.fetch_ban_roles.component.values]
-            for role_id in (*remote_ids, *fetch_ids):
+            remote_unban_ids = [
+                int(role.id) for role in self.remote_unban_roles.component.values
+            ]
+
+            for role_id in (*remote_ids, *fetch_ids, *remote_unban_ids):
                 if role_id == guild.id:
                     await reply(
                         interaction,
@@ -1063,6 +1103,8 @@ def build_settings_command(
 
             try:
                 apply_game_ban_settings(remote_ids, fetch_ids)
+                apply_remote_unban_settings(remote_unban_ids)
+
                 # Keep the in-memory config aligned with the current session.
                 # config.json remains the persistent source across restarts.
                 CONFIG.setdefault("game_ban", {})["remote_ban_access"] = list(
@@ -1070,6 +1112,9 @@ def build_settings_command(
                 )
                 CONFIG.setdefault("game_ban", {})["fetch_ban_access"] = list(
                     fetch_ids
+                )
+                CONFIG.setdefault("game_ban", {})["remote_unban_access"] = list(
+                    remote_unban_ids
                 )
             except Exception:
                 logger.exception("Could not apply game ban settings")
@@ -1089,13 +1134,21 @@ def build_settings_command(
                 if fetch_ids
                 else "not set"
             )
+            remote_unban_text = (
+                ", ".join(f"<@&{role_id}>" for role_id in remote_unban_ids)
+                if remote_unban_ids
+                else "not set"
+            )
+
             await reply(
                 interaction,
                 "**Game ban settings updated for this session.**\n"
                 f"/remote_ban roles: {remote_text}\n"
-                f"/fetch_ban roles: {fetch_text}\n\n"
-                "To keep these after a restart, set `game_ban.remote_ban_access` and "
-                "`game_ban.fetch_ban_access` in `config.json`.",
+                f"/fetch_ban roles: {fetch_text}\n"
+                f"/remote_unban roles: {remote_unban_text}\n\n"
+                "To keep these after a restart, set `game_ban.remote_ban_access`, "
+                "`game_ban.fetch_ban_access` and `game_ban.remote_unban_access` "
+                "in `config.json`.",
             )
 
     class SettingsMenuView(discord.ui.View):
