@@ -11,7 +11,7 @@ from typing import Any, Callable
 import discord
 from discord import app_commands
 
-import group_scan
+from Other_Commands import group_scan
 from settings import CONFIG
 
 logger = logging.getLogger("discord-log-bot.leaderboard")
