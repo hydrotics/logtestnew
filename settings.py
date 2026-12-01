@@ -1201,5 +1201,87 @@ def build_settings_command(
             label="Booster config",
             style=discord.ButtonStyle.secondary,
             row=0,
-     
-... (4 KB left)
+        )
+        async def booster_config(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction, section="booster"):
+                await interaction.response.send_modal(BoosterConfigModal())
+
+        @discord.ui.button(
+            label="Booster group rank",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        async def booster_group_rank(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction, section="group_rank"):
+                await interaction.response.send_modal(BoosterGroupRankChannelsModal())
+
+        @discord.ui.button(
+            label="Creation approval",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        async def creation_approval(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction):
+                await interaction.response.send_modal(CreationApprovalModal())
+
+        @discord.ui.button(
+            label="Game ban",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        async def game_ban(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction, section="game_ban"):
+                await interaction.response.send_modal(GameBanConfigModal())
+
+    @app_commands.command(
+        name="settings",
+        description="Configure bot logging, roles, embed colour and creation channels (staff only).",
+    )
+    @app_commands.guild_only()
+    async def settings(interaction: discord.Interaction) -> None:
+        if not can_use_settings(interaction.user):
+            await interaction.response.send_message(
+                "You don't have permission to use `/settings`.",
+                ephemeral=True,
+            )
+            return
+
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Run this command inside the server you want to configure.",
+                ephemeral=True,
+            )
+            return
+
+        view = SettingsMenuView(
+            show_main_config=can_use_general_settings(interaction.user),
+            show_forum_config=can_use_forum_config(interaction.user),
+            show_booster_config=can_use_booster_config(interaction.user),
+            show_booster_group_rank=can_manage_group_rank(interaction.user),
+            show_creation_approval=can_use_general_settings(interaction.user),
+            show_game_ban=can_manage_game_ban(interaction.user),
+        )
+
+        await interaction.response.send_message(
+            "Choose a configuration section:",
+            view=view,
+            ephemeral=True,
+        )
+
+    return settings
