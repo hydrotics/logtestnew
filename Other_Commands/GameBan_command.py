@@ -85,7 +85,7 @@ MAX_USERNAME_LENGTH = 20
 MAX_DISPLAY_REASON = 400
 MAX_PRIVATE_REASON = 1000
 MAX_SHOWN_REASON = 300
-MAX_HEADSHOT_BYTES = 7_500_000
+MAX_HEADSHOT_BYTES = 1_000_000
 
 _USERNAME_RE = re.compile(r"[A-Za-z0-9_]+")
 _DURATION_RE = re.compile(r"(?:\d+[smhdw])+")
@@ -134,6 +134,7 @@ class PastBan(NamedTuple):
     reason: str
     staff_id: int | None
     staff_label: str | None
+    kind: str = "ban"  # "ban" = a finished ban, "unban" = a separate unban record
 
 
 _session: aiohttp.ClientSession | None = None
@@ -269,7 +270,7 @@ def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> 
 
     results: list[PastBan] = []
 
-    def close(current: dict[str, Any], at: float, how: str) -> None:
+    def close(current: dict[str, Any], at: float, how: str) -> str:
         start, seconds = current["start"], current["seconds"]
         if seconds is not None and start + seconds <= at:
             at, how = start + seconds, "expired"
@@ -279,13 +280,25 @@ def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> 
                 current["reason"], current["staff_id"], current["staff_label"],
             )
         )
+        return how
 
     for chain in chains.values():
         chain.sort(key=lambda item: item[0])
         current: dict[str, Any] | None = None
         for created, log in chain:
             if current is not None:
-                close(current, created, "replaced" if log.get("active") else "lifted")
+                how = close(current, created, "replaced" if log.get("active") else "lifted")
+                if how == "lifted":
+                    # The ban stays a record (its Unbanned time is filled in above);
+                    # the unban itself is also recorded as its own entry.
+                    unban_reason, unban_staff_id = _split_private_reason(log)
+                    results.append(
+                        PastBan(
+                            (label,), int(created), None, int(created), "unban",
+                            unban_reason, unban_staff_id, _moderator_label(log),
+                            "unban",
+                        )
+                    )
                 current = None
             if log.get("active"):
                 reason, staff_id = _split_private_reason(log)
@@ -309,7 +322,8 @@ def _merge_past_bans(groups: list[list[PastBan]]) -> list[PastBan]:
     for ban in sorted((b for group in groups for b in group), key=lambda b: b.start_ts, reverse=True):
         for index, other in enumerate(merged):
             if (
-                other.seconds == ban.seconds
+                other.kind == ban.kind
+                and other.seconds == ban.seconds
                 and other.reason == ban.reason
                 and other.staff_id == ban.staff_id
                 and abs(other.start_ts - ban.start_ts) <= HISTORY_MERGE_WINDOW
@@ -335,6 +349,15 @@ _HOW_TEXT = {
 
 def _record_text(number: int, ban: PastBan) -> str:
     issued_by = f"<@{ban.staff_id}>" if ban.staff_id else (ban.staff_label or "Unknown")
+    if ban.kind == "unban":
+        return "\n".join(
+            [
+                f"### Record #{number} · Unban",
+                f"**Issued:** <t:{ban.start_ts}:f> · {issued_by}",
+                f"**Locations:** {_locations_text(list(ban.locations))}",
+                f"**Reason:** {_display_reason(ban.reason, MAX_HISTORY_REASON)}",
+            ]
+        )
     return "\n".join(
         [
             f"### Record #{number}",
@@ -404,12 +427,14 @@ class HistoryPagerView(_GatedView):
     def _render(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
-        count = len(self.past_bans)
+        count = sum(1 for record in self.past_bans if record.kind == "ban")
+        unbans = len(self.past_bans) - count
+        unban_text = f" · {unbans} unban{'' if unbans == 1 else 's'}" if unbans else ""
         container.add_item(
             discord.ui.TextDisplay(
                 "# **Moderation History**\n"
                 f"{discord.utils.escape_markdown(self.roblox_name)} (`{self.roblox_id}`) · "
-                f"{count} past ban{'' if count == 1 else 's'}"
+                f"{count} past ban{'' if count == 1 else 's'}{unban_text}"
             )
         )
         start = self.page * RECORDS_PER_PAGE
