@@ -116,6 +116,8 @@ DEFAULT_SETTINGS = {
     )
 }
 
+# Keep the bot-wide configuration in one place. DEFAULT_SETTINGS remains
+# available with its original shape for compatibility with existing imports.
 BOT_SETTINGS = CONFIG["bot"]
 
 
@@ -173,6 +175,8 @@ def _build_runtime_defaults() -> dict[str, int | str | bool]:
         ) from exc
 
 
+# Normalised startup values are consumed by main.py instead of repeating
+# conversions and validation there.
 DEFAULT_RUNTIME_SETTINGS = _build_runtime_defaults()
 
 
@@ -200,8 +204,8 @@ def build_settings_command(
     get_group_rank_settings: GetGroupRankSettings,
     apply_game_ban_settings: ApplyGameBanSettings,
     get_game_ban_settings: GetGameBanSettings,
-    apply_remote_unban_settings: ApplyRemoteUnbanSettings,
-    get_remote_unban_settings: GetRemoteUnbanSettings,
+    apply_remote_unban_settings: ApplyRemoteUnbanSettings | None = None,
+    get_remote_unban_settings: GetRemoteUnbanSettings | None = None,
 ) -> app_commands.Command:
     async def reply(interaction: discord.Interaction, message: str) -> None:
         if interaction.response.is_done():
@@ -228,6 +232,8 @@ def build_settings_command(
     def can_use_general_settings(user: Any) -> bool:
         return user.id == owner_id or is_main_staff(user) or is_booster_staff(user)
 
+    # Forum settings are restricted to the bot owner and forum manager role.
+    # Having the booster staff role alone does NOT grant forum config access.
     def can_use_forum_config(user: Any) -> bool:
         return user.id == owner_id or is_forum_manager(user)
 
@@ -1006,6 +1012,9 @@ def build_settings_command(
         def __init__(self) -> None:
             super().__init__(timeout=UI_TIMEOUT)
 
+            # The runtime game-ban module may not have been initialised from
+            # config.json yet. Read its current values first, then fall back to
+            # the configured defaults so roles are pre-selected on first open.
             try:
                 runtime_remote_ids, runtime_fetch_ids = get_game_ban_settings()
             except Exception:
@@ -1014,15 +1023,18 @@ def build_settings_command(
                     "using config.json defaults instead."
                 )
                 runtime_remote_ids, runtime_fetch_ids = (), ()
-
             try:
-                runtime_remote_unban_ids = get_remote_unban_settings()
+                runtime_unban_ids = (
+                    get_remote_unban_settings()
+                    if get_remote_unban_settings is not None
+                    else ()
+                )
             except Exception:
                 logger.exception(
                     "Could not read the current remote-unban role settings; "
                     "using config.json defaults instead."
                 )
-                runtime_remote_unban_ids = ()
+                runtime_unban_ids = ()
 
             def normalise_role_ids(values: Any) -> list[int]:
                 role_ids: list[int] = []
@@ -1038,10 +1050,9 @@ def build_settings_command(
                 return role_ids[:25]
 
             configured_game_ban = CONFIG.get("game_ban", {})
-
             remote_ids = normalise_role_ids(runtime_remote_ids)
             fetch_ids = normalise_role_ids(runtime_fetch_ids)
-            remote_unban_ids = normalise_role_ids(runtime_remote_unban_ids)
+            unban_ids = normalise_role_ids(runtime_unban_ids)
 
             if not remote_ids:
                 remote_ids = normalise_role_ids(
@@ -1051,8 +1062,8 @@ def build_settings_command(
                 fetch_ids = normalise_role_ids(
                     configured_game_ban.get("fetch_ban_access", [])
                 )
-            if not remote_unban_ids:
-                remote_unban_ids = normalise_role_ids(
+            if not unban_ids:
+                unban_ids = normalise_role_ids(
                     configured_game_ban.get("remote_unban_access", [])
                 )
 
@@ -1063,10 +1074,11 @@ def build_settings_command(
                 discord.Object(id=role_id) for role_id in fetch_ids
             ]
             self.remote_unban_roles.component.default_values = [
-                discord.Object(id=role_id) for role_id in remote_unban_ids
+                discord.Object(id=role_id) for role_id in unban_ids
             ]
 
         async def on_submit(self, interaction: discord.Interaction) -> None:
+            # Owner only, checked again here in case the modal is ever reached another way.
             if not can_manage_game_ban(interaction.user):
                 await reply(
                     interaction, "Only the bot owner can change game ban settings."
@@ -1082,11 +1094,8 @@ def build_settings_command(
 
             remote_ids = [int(role.id) for role in self.remote_ban_roles.component.values]
             fetch_ids = [int(role.id) for role in self.fetch_ban_roles.component.values]
-            remote_unban_ids = [
-                int(role.id) for role in self.remote_unban_roles.component.values
-            ]
-
-            for role_id in (*remote_ids, *fetch_ids, *remote_unban_ids):
+            unban_ids = [int(role.id) for role in self.remote_unban_roles.component.values]
+            for role_id in (*remote_ids, *fetch_ids, *unban_ids):
                 if role_id == guild.id:
                     await reply(
                         interaction,
@@ -1103,8 +1112,8 @@ def build_settings_command(
 
             try:
                 apply_game_ban_settings(remote_ids, fetch_ids)
-                apply_remote_unban_settings(remote_unban_ids)
-
+                if apply_remote_unban_settings is not None:
+                    apply_remote_unban_settings(unban_ids)
                 # Keep the in-memory config aligned with the current session.
                 # config.json remains the persistent source across restarts.
                 CONFIG.setdefault("game_ban", {})["remote_ban_access"] = list(
@@ -1114,7 +1123,7 @@ def build_settings_command(
                     fetch_ids
                 )
                 CONFIG.setdefault("game_ban", {})["remote_unban_access"] = list(
-                    remote_unban_ids
+                    unban_ids
                 )
             except Exception:
                 logger.exception("Could not apply game ban settings")
@@ -1134,21 +1143,20 @@ def build_settings_command(
                 if fetch_ids
                 else "not set"
             )
-            remote_unban_text = (
-                ", ".join(f"<@&{role_id}>" for role_id in remote_unban_ids)
-                if remote_unban_ids
+            unban_text = (
+                ", ".join(f"<@&{role_id}>" for role_id in unban_ids)
+                if unban_ids
                 else "not set"
             )
-
             await reply(
                 interaction,
                 "**Game ban settings updated for this session.**\n"
                 f"/remote_ban roles: {remote_text}\n"
                 f"/fetch_ban roles: {fetch_text}\n"
-                f"/remote_unban roles: {remote_unban_text}\n\n"
-                "To keep these after a restart, set `game_ban.remote_ban_access`, "
-                "`game_ban.fetch_ban_access` and `game_ban.remote_unban_access` "
-                "in `config.json`.",
+                f"/remote_unban roles: {unban_text}\n\n"
+                "To keep these after a restart, set "
+                "`game_ban.remote_ban_access`, `game_ban.fetch_ban_access`, and "
+                "`game_ban.remote_unban_access` in `config.json`.",
             )
 
     class SettingsMenuView(discord.ui.View):
@@ -1322,6 +1330,7 @@ def build_settings_command(
             )
             return
 
+        # Only add buttons for sections the current user is authorised to access.
         view = SettingsMenuView(
             show_main_config=can_use_general_settings(interaction.user),
             show_forum_config=can_use_forum_config(interaction.user),
