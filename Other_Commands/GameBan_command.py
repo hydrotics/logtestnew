@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import asyncio
@@ -548,58 +547,77 @@ def build_ban_view(
     issued_at: int | None = None,
     avatar_file: discord.File | None = None,
     locations: list[str] | None = None,
+    is_unban: bool = False,
 ) -> discord.ui.LayoutView:
-    """Build the public ban confirmation or the separate moderation log entry."""
+    """Build the public ban/unban confirmation or the separate moderation log entry."""
     view = discord.ui.LayoutView(timeout=None)
     container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
     safe_name = discord.utils.escape_markdown(roblox_name)
 
-    details = [
-        f"**Duration:** {duration_label or _duration_text(seconds)}",
-        f"**Expires:** {_expires_text(seconds, expires_ts)}",
-    ]
+    if is_unban:
+        # Unbans have no duration/expiry, and the reason is optional.
+        details: list[str] = []
+        if reason:
+            details.append(f"**Reason:** {_display_reason(reason)}")
+    else:
+        details = [
+            f"**Duration:** {duration_label or _duration_text(seconds)}",
+            f"**Expires:** {_expires_text(seconds, expires_ts)}",
+        ]
 
     if is_log_message:
-        intro = (
-            f"Player {safe_name} (`{roblox_id}`) has been banned for:\n"
-            f"> {_display_reason(reason)}"
-        )
         staff_text = issued_by or "Unknown"
         date_text = f"<t:{issued_at}:f>" if issued_at is not None else "Unknown"
+        if is_unban:
+            intro = f"Player {safe_name} (`{roblox_id}`) has been unbanned."
+            heading = "# **Player Unbanned**\n"
+            issued_label = "**Unbanned by:**"
+        else:
+            intro = (
+                f"Player {safe_name} (`{roblox_id}`) has been banned for:\n"
+                f"> {_display_reason(reason)}"
+            )
+            heading = "# **Player Banned**\n"
+            issued_label = "**Issued by:**"
         content = "\n\n".join(
             [
-                "# **Player Banned**\n" + intro,
+                heading + intro,
                 "\n".join(
                     details
                     + [
                         f"**Locations:** {_locations_text(locations)}",
-                        f"**Issued by:** {staff_text} · {date_text}",
+                        f"{issued_label} {staff_text} · {date_text}",
                     ]
                 ),
             ]
         )
         container.add_item(discord.ui.TextDisplay(content))
     else:
+        verb = "unban" if is_unban else "ban"
+        past = "unbanned" if is_unban else "banned"
         if BAN_LOGGING_CHANNEL_ID and show_log_notice:
             announcement = (
-                f"The ban for {safe_name} (`{roblox_id}`) was logged in "
+                f"The {verb} for {safe_name} (`{roblox_id}`) was logged in "
                 f"<#{BAN_LOGGING_CHANNEL_ID}>."
             )
         elif BAN_LOGGING_CHANNEL_ID:
             announcement = (
-                f"The ban for {safe_name} (`{roblox_id}`) was applied, but could not be "
+                f"The {verb} for {safe_name} (`{roblox_id}`) was applied, but could not be "
                 f"logged in <#{BAN_LOGGING_CHANNEL_ID}>."
             )
         else:
             announcement = (
-                f"The ban for {safe_name} (`{roblox_id}`) was applied. "
+                f"The {verb} for {safe_name} (`{roblox_id}`) was applied. "
                 "No logging channel is configured."
             )
 
-        public_details = details + [f"**Reason:** {_display_reason(reason)}"]
-        content = "\n\n".join(
-            ["# **Successfully Banned**\n" + announcement, "\n".join(public_details)]
-        )
+        if is_unban:
+            public_details = details + [f"**Locations:** {_locations_text(locations)}"]
+            title = "# **Successfully Unbanned**\n"
+        else:
+            public_details = details + [f"**Reason:** {_display_reason(reason)}"]
+            title = "# **Successfully Banned**\n"
+        content = "\n\n".join([title + announcement, "\n".join(public_details)])
         text = discord.ui.TextDisplay(content)
         if avatar_file is not None:
             container.add_item(
