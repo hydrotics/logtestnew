@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import asyncio
@@ -44,6 +45,15 @@ MAX_HISTORY_REASON = 200
 HISTORY_MERGE_WINDOW = 120
 HISTORY_VIEW_TIMEOUT = 840
 HISTORY_EPHEMERAL = True
+UNBAN_LOG_LOOKUP_WINDOW = 120
+UNBAN_LOG_MATCH_WINDOW = 300
+UNBAN_LOG_LOOKUP_LIMIT = 100
+
+_UNBAN_LOG_USER_RE = re.compile(r"\(`(\d+)`\) has been unbanned\.", re.IGNORECASE)
+_UNBAN_LOG_ACTOR_RE = re.compile(r"\*\*Issued by:\*\*\s*<@!?(\d+)>", re.IGNORECASE)
+_UNBAN_LOG_TIME_RE = re.compile(
+    r"\*\*Issued by:\*\*.*?<t:(\d+):f>", re.IGNORECASE | re.DOTALL
+)
 
 
 def _role_ids(value: Any) -> tuple[int, ...]:
@@ -85,14 +95,14 @@ MAX_USERNAME_LENGTH = 20
 MAX_DISPLAY_REASON = 400
 MAX_PRIVATE_REASON = 1000
 MAX_SHOWN_REASON = 300
-MAX_HEADSHOT_BYTES = 1_000_000
+MAX_HEADSHOT_BYTES = 7_500_000
 
 _USERNAME_RE = re.compile(r"[A-Za-z0-9_]+")
 _DURATION_RE = re.compile(r"(?:\d+[smhdw])+")
 _DURATION_PART_RE = re.compile(r"(\d+)([smhdw])")
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _PERMANENT_WORDS = {"inf", "perm", "permanent", "forever", "infinite", "indefinite"}
-_STAFF_TAG_RE = re.compile(r"\s*\[staff:(\d{15,25})\]\s*$")
+_STAFF_TAG_RE = re.compile(r"\s*\[staff:(\d{15,25})\]", re.IGNORECASE)
 _FRACTION_RE = re.compile(r"\.(\d+)")
 
 _NO_PERMISSION = "You don't have permission to use this command."
@@ -124,7 +134,7 @@ class Restriction(NamedTuple):
 
 
 class PastBan(NamedTuple):
-    """One finished ban, rebuilt from Roblox's restriction change log."""
+    """One moderation record, rebuilt from Roblox's restriction change log."""
 
     locations: tuple[str, ...]
     start_ts: int
@@ -134,7 +144,7 @@ class PastBan(NamedTuple):
     reason: str
     staff_id: int | None
     staff_label: str | None
-    kind: str = "ban"  # "ban" = a finished ban, "unban" = a separate unban record
+    kind: str = "ban"
 
 
 _session: aiohttp.ClientSession | None = None
@@ -253,15 +263,21 @@ def _locations_text(locations: list[str] | None) -> str:
 
 
 def _moderator_label(log: dict[str, Any]) -> str | None:
-    """Fallback staff text for bans issued outside this bot."""
-    roblox_user = str((log.get("moderator") or {}).get("robloxUser") or "")
-    if roblox_user.startswith("users/") and roblox_user[6:].isdigit():
-        return f"Roblox user `{roblox_user[6:]}`"
-    return None
+    """Identify moderation events not issued through this bot."""
+    return "Manually"
+
+
+def _history_reason_and_staff(info: dict[str, Any]) -> tuple[str, int | None]:
+    private = str(info.get("privateReason") or "")
+    match = _STAFF_TAG_RE.search(private)
+    reason = _STAFF_TAG_RE.sub("", private).strip()
+    if not reason and not match:
+        reason = str(info.get("displayReason") or "").strip()
+    return reason, int(match.group(1)) if match else None
 
 
 def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> list[PastBan]:
-    """Turn Roblox's restriction change log into finished bans."""
+    """Turn Roblox's restriction change log into ban and unban records."""
     chains: dict[str, list[tuple[float, dict[str, Any]]]] = {}
     for log in logs:
         created = _parse_time(log.get("createTime"))
@@ -270,35 +286,29 @@ def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> 
 
     results: list[PastBan] = []
 
-    def close(current: dict[str, Any], at: float, how: str) -> str:
+    def close(current: dict[str, Any], at: float, how: str) -> bool:
         start, seconds = current["start"], current["seconds"]
-        if seconds is not None and start + seconds <= at:
+        expired = seconds is not None and start + seconds <= at
+        if expired:
             at, how = start + seconds, "expired"
         results.append(
             PastBan(
                 (label,), int(start), seconds, int(at), how,
-                current["reason"], current["staff_id"], current["staff_label"],
+                current["reason"], current["staff_id"], current["staff_label"], "ban",
             )
         )
-        return how
+        return expired
 
     for chain in chains.values():
         chain.sort(key=lambda item: item[0])
         current: dict[str, Any] | None = None
         for created, log in chain:
+            unban_is_expiry = False
             if current is not None:
-                how = close(current, created, "replaced" if log.get("active") else "lifted")
-                if how == "lifted":
-                    # The ban stays a record (its Unbanned time is filled in above);
-                    # the unban itself is also recorded as its own entry.
-                    unban_reason, unban_staff_id = _split_private_reason(log)
-                    results.append(
-                        PastBan(
-                            (label,), int(created), None, int(created), "unban",
-                            unban_reason, unban_staff_id, _moderator_label(log),
-                            "unban",
-                        )
-                    )
+                if log.get("active"):
+                    close(current, created, "replaced")
+                else:
+                    unban_is_expiry = close(current, created, "lifted")
                 current = None
             if log.get("active"):
                 reason, staff_id = _split_private_reason(log)
@@ -307,8 +317,23 @@ def _past_bans_from_logs(logs: list[dict[str, Any]], label: str, now: float) -> 
                     "seconds": _parse_api_duration(log.get("duration")),
                     "reason": reason,
                     "staff_id": staff_id,
-                    "staff_label": _moderator_label(log),
+                    "staff_label": None if staff_id else _moderator_label(log),
                 }
+            elif not unban_is_expiry:
+                reason, staff_id = _history_reason_and_staff(log)
+                results.append(
+                    PastBan(
+                        (label,),
+                        int(created),
+                        None,
+                        int(created),
+                        "unbanned",
+                        reason,
+                        staff_id,
+                        None if staff_id else _moderator_label(log),
+                        "unban",
+                    )
+                )
         if current is not None and current["seconds"] is not None:
             expiry = current["start"] + current["seconds"]
             if expiry <= now:
@@ -322,8 +347,8 @@ def _merge_past_bans(groups: list[list[PastBan]]) -> list[PastBan]:
     for ban in sorted((b for group in groups for b in group), key=lambda b: b.start_ts, reverse=True):
         for index, other in enumerate(merged):
             if (
-                other.kind == ban.kind
-                and other.seconds == ban.seconds
+                other.seconds == ban.seconds
+                and other.kind == ban.kind
                 and other.reason == ban.reason
                 and other.staff_id == ban.staff_id
                 and abs(other.start_ts - ban.start_ts) <= HISTORY_MERGE_WINDOW
@@ -349,25 +374,18 @@ _HOW_TEXT = {
 
 def _record_text(number: int, ban: PastBan) -> str:
     issued_by = f"<@{ban.staff_id}>" if ban.staff_id else (ban.staff_label or "Unknown")
-    if ban.kind == "unban":
-        return "\n".join(
-            [
-                f"### Record #{number} · Unban",
-                f"**Issued:** <t:{ban.start_ts}:f> · {issued_by}",
-                f"**Locations:** {_locations_text(list(ban.locations))}",
-                f"**Reason:** {_display_reason(ban.reason, MAX_HISTORY_REASON)}",
-            ]
+    fields = [
+        f"### Record #{number} · {ban.kind.title()}",
+        f"**Issued:** <t:{ban.start_ts}:f> · {issued_by}",
+    ]
+    if ban.kind == "ban":
+        fields.append(f"**Duration:** {_duration_text(ban.seconds)}")
+    fields.append(f"**Locations:** {_locations_text(list(ban.locations))}")
+    if ban.reason or ban.kind == "ban":
+        fields.append(
+            f"**Reason:** {_display_reason(ban.reason, MAX_HISTORY_REASON)}"
         )
-    return "\n".join(
-        [
-            f"### Record #{number}",
-            f"**Issued:** <t:{ban.start_ts}:f> · {issued_by}",
-            f"**Duration:** {_duration_text(ban.seconds)}",
-            f"**Unbanned:** <t:{ban.end_ts}:f> ({_HOW_TEXT.get(ban.how, ban.how)})",
-            f"**Locations:** {_locations_text(list(ban.locations))}",
-            f"**Reason:** {_display_reason(ban.reason, MAX_HISTORY_REASON)}",
-        ]
-    )
+    return "\n".join(fields)
 
 
 class _GreyButton(discord.ui.Button):
@@ -427,23 +445,24 @@ class HistoryPagerView(_GatedView):
     def _render(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
-        count = sum(1 for record in self.past_bans if record.kind == "ban")
-        unbans = len(self.past_bans) - count
-        unban_text = f" · {unbans} unban{'' if unbans == 1 else 's'}" if unbans else ""
+        count = len(self.past_bans)
         container.add_item(
             discord.ui.TextDisplay(
                 "# **Moderation History**\n"
                 f"{discord.utils.escape_markdown(self.roblox_name)} (`{self.roblox_id}`) · "
-                f"{count} past ban{'' if count == 1 else 's'}{unban_text}"
+                f"{count} past moderation{'' if count == 1 else 's'}"
             )
         )
         start = self.page * RECORDS_PER_PAGE
         for number, ban in enumerate(
             self.past_bans[start : start + RECORDS_PER_PAGE],
-            start=start + 1,
+            start=start,
         ):
             container.add_item(discord.ui.Separator())
-            container.add_item(discord.ui.TextDisplay(_record_text(number, ban)))
+            case_number = count - number
+            container.add_item(
+                discord.ui.TextDisplay(_record_text(case_number, ban))
+            )
         if self.pages > 1:
             self.buttons = (
                 _GreyButton("<", lambda i: self.turn_page(i, -1), self.page <= 0),
@@ -574,75 +593,86 @@ def build_ban_view(
     locations: list[str] | None = None,
     is_unban: bool = False,
 ) -> discord.ui.LayoutView:
-    """Build the public ban/unban confirmation or the separate moderation log entry."""
+    """Build the public moderation confirmation or its separate log entry."""
     view = discord.ui.LayoutView(timeout=None)
     container = discord.ui.Container(accent_colour=ACCEPTED_COLOUR)
     safe_name = discord.utils.escape_markdown(roblox_name)
 
-    if is_unban:
-        # Unbans have no duration/expiry, and the reason is optional.
-        details: list[str] = []
-        if reason:
-            details.append(f"**Reason:** {_display_reason(reason)}")
-    else:
-        details = [
-            f"**Duration:** {duration_label or _duration_text(seconds)}",
-            f"**Expires:** {_expires_text(seconds, expires_ts)}",
-        ]
+    details = [] if is_unban else [
+        f"**Duration:** {duration_label or _duration_text(seconds)}",
+        f"**Expires:** {_expires_text(seconds, expires_ts)}",
+    ]
 
     if is_log_message:
-        staff_text = issued_by or "Unknown"
-        date_text = f"<t:{issued_at}:f>" if issued_at is not None else "Unknown"
         if is_unban:
             intro = f"Player {safe_name} (`{roblox_id}`) has been unbanned."
-            heading = "# **Player Unbanned**\n"
-            issued_label = "**Unbanned by:**"
+            if reason.strip():
+                details.append(f"**Reason:** {_display_reason(reason)}")
+            title = "# **Player Unbanned**"
         else:
             intro = (
                 f"Player {safe_name} (`{roblox_id}`) has been banned for:\n"
                 f"> {_display_reason(reason)}"
             )
-            heading = "# **Player Banned**\n"
-            issued_label = "**Issued by:**"
+            title = "# **Player Banned**"
+        staff_text = issued_by or "Unknown"
+        date_text = f"<t:{issued_at}:f>" if issued_at is not None else "Unknown"
         content = "\n\n".join(
             [
-                heading + intro,
+                title + "\n" + intro,
                 "\n".join(
                     details
                     + [
                         f"**Locations:** {_locations_text(locations)}",
-                        f"{issued_label} {staff_text} · {date_text}",
+                        f"**Issued by:** {staff_text} · {date_text}",
                     ]
                 ),
             ]
         )
         container.add_item(discord.ui.TextDisplay(content))
     else:
-        verb = "unban" if is_unban else "ban"
-        past = "unbanned" if is_unban else "banned"
-        if BAN_LOGGING_CHANNEL_ID and show_log_notice:
-            announcement = (
-                f"The {verb} for {safe_name} (`{roblox_id}`) was logged in "
-                f"<#{BAN_LOGGING_CHANNEL_ID}>."
-            )
-        elif BAN_LOGGING_CHANNEL_ID:
-            announcement = (
-                f"The {verb} for {safe_name} (`{roblox_id}`) was applied, but could not be "
-                f"logged in <#{BAN_LOGGING_CHANNEL_ID}>."
-            )
-        else:
-            announcement = (
-                f"The {verb} for {safe_name} (`{roblox_id}`) was applied. "
-                "No logging channel is configured."
-            )
-
         if is_unban:
-            public_details = details + [f"**Locations:** {_locations_text(locations)}"]
-            title = "# **Successfully Unbanned**\n"
+            if BAN_LOGGING_CHANNEL_ID and show_log_notice:
+                announcement = (
+                    f"The unban for {safe_name} (`{roblox_id}`) was logged in "
+                    f"<#{BAN_LOGGING_CHANNEL_ID}>."
+                )
+            elif BAN_LOGGING_CHANNEL_ID:
+                announcement = (
+                    f"The unban for {safe_name} (`{roblox_id}`) was applied, but could not be "
+                    f"logged in <#{BAN_LOGGING_CHANNEL_ID}>."
+                )
+            else:
+                announcement = (
+                    f"The unban for {safe_name} (`{roblox_id}`) was applied. "
+                    "No logging channel is configured."
+                )
+            title = "# **Successfully Unbanned**"
+            public_details = (
+                [f"**Reason:** {_display_reason(reason)}"] if reason.strip() else []
+            )
         else:
+            if BAN_LOGGING_CHANNEL_ID and show_log_notice:
+                announcement = (
+                    f"The ban for {safe_name} (`{roblox_id}`) was logged in "
+                    f"<#{BAN_LOGGING_CHANNEL_ID}>."
+                )
+            elif BAN_LOGGING_CHANNEL_ID:
+                announcement = (
+                    f"The ban for {safe_name} (`{roblox_id}`) was applied, but could not be "
+                    f"logged in <#{BAN_LOGGING_CHANNEL_ID}>."
+                )
+            else:
+                announcement = (
+                    f"The ban for {safe_name} (`{roblox_id}`) was applied. "
+                    "No logging channel is configured."
+                )
+            title = "# **Successfully Banned**"
             public_details = details + [f"**Reason:** {_display_reason(reason)}"]
-            title = "# **Successfully Banned**\n"
-        content = "\n\n".join([title + announcement, "\n".join(public_details)])
+
+        content = "\n\n".join(
+            [title + "\n" + announcement, "\n".join(public_details)]
+        )
         text = discord.ui.TextDisplay(content)
         if avatar_file is not None:
             container.add_item(
@@ -928,11 +958,13 @@ def _credentials() -> tuple[str, list[tuple[str, str]]] | None:
 async def _send_ban_log(
     interaction: discord.Interaction,
     view_factory: Callable[[], discord.ui.LayoutView],
+    *,
+    force: bool = False,
 ) -> bool:
     """Post a fresh Components V2 copy and report whether it is in the log channel."""
     if not BAN_LOGGING_CHANNEL_ID:
         return False
-    if interaction.channel_id == BAN_LOGGING_CHANNEL_ID:
+    if interaction.channel_id == BAN_LOGGING_CHANNEL_ID and not force:
         return True
 
     client = interaction.client
@@ -957,6 +989,135 @@ async def _send_ban_log(
     except discord.HTTPException:
         logger.warning("Could not send to the ban logging channel", exc_info=True)
         return False
+
+
+def _component_text(value: Any) -> str:
+    if isinstance(value, dict):
+        pieces = [str(value["content"])] if isinstance(value.get("content"), str) else []
+        pieces.extend(_component_text(child) for child in value.values())
+        return "\n".join(piece for piece in pieces if piece)
+    if isinstance(value, (list, tuple)):
+        return "\n".join(_component_text(child) for child in value)
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return _component_text(to_dict())
+        except (TypeError, ValueError):
+            return ""
+    return ""
+
+
+def _moderation_log_text(message: discord.Message) -> str:
+    pieces = [str(getattr(message, "content", "") or "")]
+    pieces.append(_component_text(message.components))
+    for embed in getattr(message, "embeds", ()):
+        pieces.extend(
+            (
+                str(embed.title or ""),
+                str(embed.description or ""),
+                *(f"{field.name}\n{field.value}" for field in embed.fields),
+            )
+        )
+    return "\n".join(piece for piece in pieces if piece)
+
+
+async def _resolve_unban_staff_from_discord(
+    client: discord.Client,
+    roblox_id: int,
+    records: list[PastBan],
+) -> list[PastBan]:
+    """Use the bot's moderation log when Roblox omits unban privateReason."""
+    unresolved = [
+        (index, record)
+        for index, record in enumerate(records)
+        if record.kind == "unban" and record.staff_id is None
+    ]
+    if not unresolved or not BAN_LOGGING_CHANNEL_ID:
+        return records
+
+    channel = client.get_channel(BAN_LOGGING_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(BAN_LOGGING_CHANNEL_ID)
+        except discord.HTTPException:
+            logger.warning(
+                "Could not read the moderation log channel %s for unban attribution",
+                BAN_LOGGING_CHANNEL_ID,
+                exc_info=True,
+            )
+            return records
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        logger.warning(
+            "Moderation log channel %s cannot be searched for unban attribution",
+            BAN_LOGGING_CHANNEL_ID,
+        )
+        return records
+
+    windows: list[dict[str, Any]] = []
+    for index, record in sorted(unresolved, key=lambda item: item[1].start_ts):
+        start = record.start_ts - UNBAN_LOG_LOOKUP_WINDOW
+        end = record.start_ts + UNBAN_LOG_LOOKUP_WINDOW
+        if windows and start <= windows[-1]["end"]:
+            windows[-1]["end"] = max(windows[-1]["end"], end)
+            windows[-1]["records"].append((index, record))
+        else:
+            windows.append({"start": start, "end": end, "records": [(index, record)]})
+
+    assignments: dict[int, tuple[int, int]] = {}
+    bot_user_id = getattr(getattr(client, "user", None), "id", None)
+    for window in windows:
+        try:
+            async for message in channel.history(
+                after=datetime.fromtimestamp(window["start"], tz=timezone.utc),
+                before=datetime.fromtimestamp(window["end"], tz=timezone.utc),
+                limit=UNBAN_LOG_LOOKUP_LIMIT,
+                oldest_first=True,
+            ):
+                if bot_user_id and getattr(message.author, "id", None) != bot_user_id:
+                    continue
+                text = _moderation_log_text(message)
+                if "Player Unbanned" not in text:
+                    continue
+                user_match = _UNBAN_LOG_USER_RE.search(text)
+                actor_match = _UNBAN_LOG_ACTOR_RE.search(text)
+                if (
+                    user_match is None
+                    or int(user_match.group(1)) != roblox_id
+                    or actor_match is None
+                ):
+                    continue
+
+                issued_match = _UNBAN_LOG_TIME_RE.search(text)
+                logged_at = (
+                    int(issued_match.group(1))
+                    if issued_match is not None
+                    else int(message.created_at.timestamp())
+                )
+                candidates = [
+                    (index, abs(record.start_ts - logged_at))
+                    for index, record in window["records"]
+                    if abs(record.start_ts - logged_at) <= UNBAN_LOG_MATCH_WINDOW
+                ]
+                if not candidates:
+                    continue
+                index, distance = min(candidates, key=lambda item: item[1])
+                previous = assignments.get(index)
+                if previous is None or distance < previous[0]:
+                    assignments[index] = (distance, int(actor_match.group(1)))
+        except discord.HTTPException:
+            logger.warning(
+                "Could not search the moderation log around unban records for %s",
+                roblox_id,
+                exc_info=True,
+            )
+
+    if not assignments:
+        return records
+
+    resolved = list(records)
+    for index, (_, staff_id) in assignments.items():
+        resolved[index] = resolved[index]._replace(staff_id=staff_id, staff_label=None)
+    return resolved
 
 
 async def _fail(interaction: discord.Interaction, message: str) -> None:
@@ -1251,6 +1412,11 @@ def build_game_ban_commands(
             return
 
         roblox_name, roblox_id, (restrictions, past_bans) = outcome
+        past_bans = await _resolve_unban_staff_from_discord(
+            interaction.client,
+            roblox_id,
+            past_bans,
+        )
         banned_in = [
             (label, restriction)
             for (label, _), restriction in zip(universes, restrictions)
