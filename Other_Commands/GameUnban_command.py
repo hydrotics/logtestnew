@@ -18,12 +18,15 @@ REMOTE_UNBAN_ROLE_IDS: tuple[int, ...] = game_ban._role_ids(
     CONFIG["game_ban"].get("remote_unban_access")
 )
 
+
 def get_remote_unban_settings() -> tuple[int, ...]:
     return REMOTE_UNBAN_ROLE_IDS
+
 
 def apply_remote_unban_settings(role_ids: Any) -> None:
     global REMOTE_UNBAN_ROLE_IDS
     REMOTE_UNBAN_ROLE_IDS = game_ban._role_ids(role_ids)
+
 
 async def _apply_unban(
     session: aiohttp.ClientSession,
@@ -35,17 +38,13 @@ async def _apply_unban(
     staff_id: int,
     reason: str,
 ) -> None:
-    restriction: dict[str, Any] = {"active": False}
-    # Always tag the staff member so the moderation history can show who unbanned,
-    # even when no reason was given.
     tag = f" [staff:{staff_id}]"
+    restriction: dict[str, Any] = {
+        "active": False,
+        "privateReason": reason[: game_ban.MAX_PRIVATE_REASON - len(tag)] + tag,
+    }
     if reason:
-        restriction["privateReason"] = (
-            reason[: game_ban.MAX_PRIVATE_REASON - len(tag)] + tag
-        )
         restriction["displayReason"] = reason[: game_ban.MAX_DISPLAY_REASON]
-    else:
-        restriction["privateReason"] = tag.strip()
 
     async with session.patch(
         game_ban.OPEN_CLOUD_RESTRICTION_URL.format(
@@ -58,6 +57,7 @@ async def _apply_unban(
         if response.status == 200:
             return
         await game_ban._raise_api_error(response, label)
+
 
 def build_game_unban_command(*, owner_id: int) -> app_commands.Command:
     def may_use(user: discord.User | discord.Member) -> bool:
@@ -204,6 +204,7 @@ def build_game_unban_command(*, owner_id: int) -> app_commands.Command:
                 include_avatar=False,
                 is_log_message=True,
             ),
+            force=True,
         )
         await interaction.followup.send(
             view=make_unban_view(show_log_notice=logged, include_avatar=True),
