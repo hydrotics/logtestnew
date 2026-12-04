@@ -34,6 +34,11 @@ from Forum_Commands.create_log_command import build_create_log_commands
 from Other_Commands.creation_prompt_command import setup_creation_prompt
 from Other_Commands.echo_command import build_echo_commands
 from Other_Commands.leaderboard import build_leaderboard_command
+from RoleMention_app import (
+    apply_role_mention_settings,
+    build_role_mention_app,
+    get_role_mention_settings,
+)
 from Forum_Commands.status_command import build_status_command
 from settings import (
     BOT_SETTINGS,
@@ -104,8 +109,9 @@ intents.members = True
 
 
 FORUM_MANAGER_COMMANDS = {str(name) for name in BOT_SETTINGS["forum_manager_commands"]}
-# These check their own roles (set by the owner in /settings > Game ban) inside the command.
+# These check their own roles inside the command.
 GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban", "remote_unban"}
+ROLE_MENTION_COMMANDS = {"Mention Role"}
 
 
 class LogCommandTree(app_commands.CommandTree):
@@ -127,7 +133,7 @@ class LogCommandTree(app_commands.CommandTree):
                 )
                 return False
 
-        if command_name in GAME_BAN_COMMANDS:
+        if command_name in GAME_BAN_COMMANDS or command_name in ROLE_MENTION_COMMANDS:
             return True
 
         member_roles = (
@@ -277,6 +283,7 @@ class LogBot(discord.Client):
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
         )
+        role_mention_app = build_role_mention_app(owner_id=BOT_OWNER_ID)
         settings_command = build_settings_command(
             owner_id=BOT_OWNER_ID,
             manager=log_manager,
@@ -291,6 +298,8 @@ class LogBot(discord.Client):
             get_game_ban_settings=get_game_ban_settings,
             apply_remote_unban_settings=apply_remote_unban_settings,
             get_remote_unban_settings=get_remote_unban_settings,
+            apply_role_mention_settings=apply_role_mention_settings,
+            get_role_mention_settings=get_role_mention_settings,
         )
         forum_commands = (
             build_create_log_commands(manager=log_manager, owner_id=BOT_OWNER_ID),
@@ -301,6 +310,7 @@ class LogBot(discord.Client):
             game_unban_command,
             creation_prompt_command,
             leaderboard_command,
+            role_mention_app,
             settings_command,
             *echo_commands,
         )
