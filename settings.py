@@ -23,6 +23,8 @@ ApplyGameBanSettings = Callable[[list[int], list[int]], None]
 GetGameBanSettings = Callable[[], tuple[tuple[int, ...], tuple[int, ...]]]
 ApplyRemoteUnbanSettings = Callable[[list[int]], None]
 GetRemoteUnbanSettings = Callable[[], tuple[int, ...]]
+ApplyRoleMentionSettings = Callable[[list[int]], None]
+GetRoleMentionSettings = Callable[[], tuple[int, ...]]
 
 CONFIG_PATH = Path(
     os.getenv("BOT_CONFIG_PATH") or Path(__file__).resolve().with_name("config.json")
@@ -206,6 +208,8 @@ def build_settings_command(
     get_game_ban_settings: GetGameBanSettings,
     apply_remote_unban_settings: ApplyRemoteUnbanSettings | None = None,
     get_remote_unban_settings: GetRemoteUnbanSettings | None = None,
+    apply_role_mention_settings: ApplyRoleMentionSettings | None = None,
+    get_role_mention_settings: GetRoleMentionSettings | None = None,
 ) -> app_commands.Command:
     async def reply(interaction: discord.Interaction, message: str) -> None:
         if interaction.response.is_done():
@@ -1159,6 +1163,103 @@ def build_settings_command(
                 "`game_ban.remote_unban_access` in `config.json`.",
             )
 
+    class RoleMentionConfigModal(discord.ui.Modal, title="Ping Roles Whitelist"):
+        access_roles = discord.ui.Label(
+            text="Roles for Mention Role",
+            description="Members with any selected role can use the Mention Role app.",
+            component=discord.ui.RoleSelect(
+                placeholder="Select roles that can use Mention Role",
+                min_values=0,
+                max_values=25,
+                required=False,
+            ),
+        )
+
+        def __init__(self) -> None:
+            super().__init__(timeout=UI_TIMEOUT)
+            try:
+                configured_ids = (
+                    get_role_mention_settings()
+                    if get_role_mention_settings is not None
+                    else CONFIG.get("role_mention", {}).get("access_role_ids", [])
+                )
+            except Exception:
+                logger.exception("Could not read the ping roles whitelist")
+                configured_ids = CONFIG.get("role_mention", {}).get(
+                    "access_role_ids", []
+                )
+
+            role_ids: list[int] = []
+            for value in configured_ids or []:
+                if isinstance(value, bool):
+                    continue
+                try:
+                    role_id = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if role_id > 0 and role_id not in role_ids:
+                    role_ids.append(role_id)
+            self.access_roles.component.default_values = [
+                discord.Object(id=role_id) for role_id in role_ids[:25]
+            ]
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            if not can_manage_game_ban(interaction.user):
+                await reply(
+                    interaction,
+                    "Only the bot owner can change the ping roles whitelist.",
+                )
+                return
+            guild = interaction.guild
+            if guild is None:
+                await reply(
+                    interaction,
+                    "Run this command inside the server you want to configure.",
+                )
+                return
+
+            role_ids = [int(role.id) for role in self.access_roles.component.values]
+            for role_id in role_ids:
+                if role_id == guild.id:
+                    await reply(
+                        interaction,
+                        "The @everyone role cannot be used here. Choose specific "
+                        "roles or clear the list.",
+                    )
+                    return
+                if guild.get_role(role_id) is None:
+                    await reply(
+                        interaction,
+                        "One of the selected roles could not be found in this server.",
+                    )
+                    return
+
+            try:
+                if apply_role_mention_settings is None:
+                    raise RuntimeError("Ping roles whitelist settings are unavailable.")
+                apply_role_mention_settings(role_ids)
+            except Exception:
+                logger.exception("Could not apply the ping roles whitelist")
+                await reply(
+                    interaction,
+                    "I could not apply the ping roles whitelist. Check the bot logs "
+                    "and try again.",
+                )
+                return
+
+            roles_text = (
+                ", ".join(f"<@&{role_id}>" for role_id in role_ids)
+                if role_ids
+                else "not set"
+            )
+            await reply(
+                interaction,
+                "**Ping roles whitelist updated for this session.**\n"
+                f"Mention Role app roles: {roles_text}\n\n"
+                "To keep these after a restart, set "
+                "`role_mention.access_role_ids` in `config.json`.",
+            )
+
     class SettingsMenuView(discord.ui.View):
         def __init__(
             self,
@@ -1169,6 +1270,7 @@ def build_settings_command(
             show_booster_group_rank: bool = True,
             show_creation_approval: bool = True,
             show_game_ban: bool = False,
+            show_role_mention: bool = False,
         ) -> None:
             super().__init__(timeout=UI_TIMEOUT)
 
@@ -1192,6 +1294,9 @@ def build_settings_command(
             if not show_game_ban:
                 self.remove_item(self.game_ban)
 
+            if not show_role_mention:
+                self.remove_item(self.role_mention)
+
         async def _owner_only(
             self, interaction: discord.Interaction, section: str = "general"
         ) -> bool:
@@ -1200,6 +1305,13 @@ def build_settings_command(
                     await reply(
                         interaction,
                         "Only the bot owner can use game ban settings.",
+                    )
+                    return False
+            elif section == "role_mention":
+                if not can_manage_game_ban(interaction.user):
+                    await reply(
+                        interaction,
+                        "Only the bot owner can change the ping roles whitelist.",
                     )
                     return False
             elif section == "booster":
@@ -1310,6 +1422,19 @@ def build_settings_command(
             if await self._owner_only(interaction, section="game_ban"):
                 await interaction.response.send_modal(GameBanConfigModal())
 
+        @discord.ui.button(
+            label="Ping Roles whitelist",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        async def role_mention(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ) -> None:
+            if await self._owner_only(interaction, section="role_mention"):
+                await interaction.response.send_modal(RoleMentionConfigModal())
+
     @app_commands.command(
         name="settings",
         description="Configure bot logging, roles, embed colour and creation channels (staff only).",
@@ -1338,6 +1463,11 @@ def build_settings_command(
             show_booster_group_rank=can_manage_group_rank(interaction.user),
             show_creation_approval=can_use_general_settings(interaction.user),
             show_game_ban=can_manage_game_ban(interaction.user),
+            show_role_mention=(
+                can_manage_game_ban(interaction.user)
+                and apply_role_mention_settings is not None
+                and get_role_mention_settings is not None
+            ),
         )
 
         await interaction.response.send_message(
