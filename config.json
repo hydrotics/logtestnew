@@ -1,6 +1,8 @@
 {
   "_readme": [
-    "Colours are hex strings like \"#242429\". IDs are plain numbers. 0 = not set."
+    "Colours are hex strings like \"#242429\". IDs are plain numbers. 0 = not set.",
+    "Role mention presets use objects with \"visible_name\" and \"role_id\".",
+    "Use actual server role IDs."
   ],
   "defaults": {
     "bot": {
@@ -102,6 +104,37 @@
         1272262052676763659
       ],
       "logging_channel_id": 1426600282502070312
+    },
+    "role_mention": {
+      "presets": [
+        {
+          "visible_name": "Sub Announcements",
+          "role_id": 1272281012579336213
+        },
+        {
+          "visible_name": "Tester",
+          "role_id": 1272267873582317649
+        },
+        {
+          "visible_name": "Reveals",
+          "role_id": 1272273015077601372
+        },
+        {
+          "visible_name": "Server Booster",
+          "role_id": 1272315425966784621
+        },
+        {
+          "visible_name": "Content Creator",
+          "role_id": 1275355277830389812
+        },
+        {
+          "visible_name": "Game Announcements",
+          "role_id": 1272272732943290448
+        }
+      ],
+      "access_role_ids": [
+        1272261751013900288
+      ]
     }
   }
 }
