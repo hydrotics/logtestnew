@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import os
-import sqlite3
+import tempfile
 import threading
 import time
 from collections import deque
@@ -22,7 +22,9 @@ from typing import (
 )
 
 import aiohttp
+import sqlcipher3
 
+from secure_storage import get_encryption_key
 
 import discord
 
@@ -297,21 +299,44 @@ class Database:
     slow and blocked the event loop longer than necessary).
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, key: Optional[str] = None) -> None:
         self.path = path
+        if key is None:
+            key = get_encryption_key()
+        else:
+            if len(key) != 64:
+                raise RuntimeError(
+                    "BOT_DATABASE_KEY must be set to exactly 64 hexadecimal characters "
+                    "(32 random bytes)."
+                )
+            try:
+                key = bytes.fromhex(key).hex()
+            except ValueError as exc:
+                raise RuntimeError(
+                    "BOT_DATABASE_KEY must contain only hexadecimal characters."
+                ) from exc
+        self._key = key
+
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=30000")
-        self._initialize()
+        self._encrypt_plaintext_database(path)
+        self._conn = sqlcipher3.connect(path, timeout=30, check_same_thread=False)
+        try:
+            self._set_key(self._conn, self._key)
+            self._verify_database(self._conn)
+            self._conn.row_factory = sqlcipher3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+            self._initialize()
+        except Exception:
+            self._conn.close()
+            raise
 
     @contextmanager
-    def _session(self) -> Iterator[sqlite3.Connection]:
+    def _session(self) -> Iterator[sqlcipher3.Connection]:
         """Commit on success, roll back on error."""
         with self._lock:
             try:
@@ -320,6 +345,78 @@ class Database:
             except Exception:
                 self._conn.rollback()
                 raise
+
+    @staticmethod
+    def _set_key(connection: sqlcipher3.Connection, key: str) -> None:
+        connection.execute(f"""PRAGMA key = "x'{key}'" """)
+
+    @staticmethod
+    def _verify_database(connection: sqlcipher3.Connection) -> None:
+        version = connection.execute("PRAGMA cipher_version").fetchone()
+        if not version or not version[0]:
+            raise RuntimeError(
+                "The installed SQLite library does not support SQLCipher."
+            )
+        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+
+    def _encrypt_plaintext_database(self, path: str) -> None:
+        if not os.path.isfile(path):
+            return
+        with open(path, "rb") as database_file:
+            if database_file.read(16) != b"SQLite format 3\x00":
+                return
+
+        parent = os.path.dirname(os.path.abspath(path))
+        descriptor, encrypted_path = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".",
+            suffix=".encrypted",
+            dir=parent,
+        )
+        os.close(descriptor)
+        os.remove(encrypted_path)
+
+        try:
+            source: Optional[sqlcipher3.Connection] = None
+            try:
+                source = sqlcipher3.connect(path, timeout=30)
+                checkpoint = source.execute(
+                    "PRAGMA wal_checkpoint(TRUNCATE)"
+                ).fetchone()
+                if checkpoint and int(checkpoint[0]) != 0:
+                    raise RuntimeError(
+                        "Could not checkpoint the existing database before "
+                        f"encryption: {checkpoint!r}"
+                    )
+
+                quoted_path = encrypted_path.replace("'", "''")
+                source.execute(
+                    f"""ATTACH DATABASE '{quoted_path}' AS encrypted KEY "x'{self._key}'" """
+                )
+                source.execute("SELECT sqlcipher_export('encrypted')").fetchone()
+                source.execute("DETACH DATABASE encrypted")
+                source.commit()
+            finally:
+                if source is not None:
+                    source.close()
+
+            encrypted = sqlcipher3.connect(encrypted_path, timeout=30)
+            try:
+                self._set_key(encrypted, self._key)
+                self._verify_database(encrypted)
+            finally:
+                encrypted.close()
+
+            for suffix in ("-wal", "-shm"):
+                sidecar = path + suffix
+                if os.path.exists(sidecar):
+                    os.remove(sidecar)
+            os.replace(encrypted_path, path)
+            logger.info("Encrypted existing plaintext SQLite database at %s.", path)
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                temporary_file = encrypted_path + suffix
+                if os.path.exists(temporary_file):
+                    os.remove(temporary_file)
 
     def close(self) -> None:
         with self._lock:
@@ -634,7 +731,7 @@ class LogManager:
         self._last_auto_reconcile = 0.0
         self._abort = False
         self._consecutive_failures = 0
-        self.status_mention = "`/status`"
+        self.status_mention = "live progress"
 
         # Background archiving of freshly created posts.
         self._archive_tasks: set[asyncio.Task] = set()
@@ -1172,6 +1269,85 @@ class LogManager:
 
         return bool(self._queue_auto_members([member]))
 
+    async def delete_departed_member_log(self, user_id: int) -> bool:
+        """Delete a departed member's forum post before removing its database row."""
+        thread_id = self.known_logs.get(user_id)
+        if thread_id is None:
+            return False
+
+        thread = self.bot.get_channel(thread_id)
+        if thread is None:
+            try:
+                thread = await self.bot.fetch_channel(thread_id)
+            except discord.NotFound:
+                thread = None
+            except discord.HTTPException:
+                logger.warning(
+                    "Could not fetch forum post %s for departed member %s.",
+                    thread_id,
+                    user_id,
+                    exc_info=True,
+                )
+                return False
+
+        if thread is not None:
+            if not isinstance(thread, discord.Thread):
+                logger.error(
+                    "Stored member-log channel %s is not a thread; keeping its record.",
+                    thread_id,
+                )
+                return False
+            if thread.parent_id != self.forum_channel_id:
+                logger.error(
+                    "Stored member-log thread %s is outside the configured forum; "
+                    "keeping its record.",
+                    thread_id,
+                )
+                return False
+
+            try:
+                await thread.delete(reason=f"Member {user_id} left the server")
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                logger.warning(
+                    "Could not delete forum post %s for departed member %s.",
+                    thread_id,
+                    user_id,
+                    exc_info=True,
+                )
+                return False
+
+        self.known_logs.pop(user_id, None)
+        self.database.remove_member_log(user_id)
+        logger.info(
+            "Removed member log %s and its stored record after member %s left.",
+            thread_id,
+            user_id,
+        )
+        return True
+
+    async def cleanup_departed_member_logs(self, guild: discord.Guild) -> None:
+        """Find departures missed while offline using one member chunk request."""
+        remaining_ids = set(self.known_logs)
+        if not remaining_ids:
+            return
+
+        members = await guild.chunk(cache=False)
+        for member in members:
+            remaining_ids.discard(member.id)
+
+        if not remaining_ids:
+            logger.info("Daily departed-member cleanup found no departed members.")
+            return
+
+        logger.info(
+            "Daily departed-member cleanup found %d member logs to remove.",
+            len(remaining_ids),
+        )
+        for user_id in remaining_ids:
+            await self.delete_departed_member_log(user_id)
+
     def schedule_auto_reconcile(self, force: bool = False) -> None:
         """Schedule a startup/reconnect reconciliation when Auto Log is enabled.
 
@@ -1299,8 +1475,7 @@ async def monitor_job_message(
             try:
                 await interaction.edit_original_response(
                     content=(
-                        f"{operation_text}. View the "
-                        f"{manager.status_mention} below:"
+                        f"{operation_text}. View the `{manager.status_mention}` below:"
                     ),
                     embed=build_status_embed(job),
                     view=None,
