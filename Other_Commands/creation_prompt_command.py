@@ -27,7 +27,6 @@ AUDIO_EXTENSIONS = {
     ".flac", ".wma", ".weba", ".amr", ".aiff", ".aif",
 }
 
-# Pending submissions that wait longer than this are deleted and resent.
 PENDING_RESEND_AFTER = 24 * 60 * 60
 PENDING_CHECK_INTERVAL = 600
 PENDING_RETRY_DELAY = 3600
@@ -258,11 +257,8 @@ def setup_creation_prompt(
                 await self._run_review(interaction, message, True)
                 return
 
-            # Denials ask for a reason first. The lock is only taken once the
-            # modal is submitted, so closing the modal can't leave it stuck.
             await interaction.response.send_modal(DenyReasonModal(self, message))
             try:
-                # Reset the select so "Deny" doesn't stay highlighted if cancelled.
                 await message.edit(view=review_view(self.user_id))
             except (discord.HTTPException, AttributeError):
                 pass
@@ -313,9 +309,6 @@ def setup_creation_prompt(
             )
 
             try:
-                # Only accepted submissions need their original attachments
-                # downloaded for a second upload. Denied submissions keep their
-                # existing review-channel attachments and are never downloaded.
                 if accepted and attachments:
                     used_filenames: set[str] = set()
                     async with aiohttp.ClientSession() as session:
@@ -339,11 +332,6 @@ def setup_creation_prompt(
                             media_visual.append(is_visual_media(attachment))
                             media_sources.append((temporary_path, filename))
                 elif not attachments:
-                    # Recovery fallback for older submissions where only an
-                    # embed image URL remains. Stream it to disk rather than
-                    # loading the complete image into memory. Keep a separate
-                    # upload for the review message so the media remains visible
-                    # there after acceptance as well as denial.
                     image_url = source_embed.image.url if source_embed.image else None
                     if image_url and image_url.startswith(("https://", "http://")):
                         filename = (
@@ -390,9 +378,6 @@ def setup_creation_prompt(
                         )
                         return
 
-                    # Publish the accepted creation with Components V2. The
-                    # layout is: username + mention beside avatar, divider,
-                    # every image/video, then the original submission text.
                     description = source_embed.description or " "
                     submitter = (
                         interaction.guild.get_member(self.user_id)
@@ -410,9 +395,6 @@ def setup_creation_prompt(
                         else source_embed.author.icon_url
                     )
 
-                    # Components V2 messages cannot contain a legacy discord.Embed.
-                    # A Container gives the layout an embed-like card background and
-                    # uses the configured global embed colour as its accent.
                     published_view = discord.ui.LayoutView(timeout=None)
                     published_container = discord.ui.Container(
                         accent_colour=configured_embed_colour(manager)
@@ -429,7 +411,6 @@ def setup_creation_prompt(
                             )
                         )
                     else:
-                        # Older submissions may not have stored an avatar URL.
                         published_container.add_item(
                             discord.ui.TextDisplay(header_text)
                         )
@@ -437,9 +418,6 @@ def setup_creation_prompt(
                     published_container.add_item(
                         discord.ui.Separator(visible=True)
                     )
-                    # Images/videos render inline in a MediaGallery. Audio can't
-                    # be played inside a Components V2 container, so it is sent
-                    # as a normal attachment message right under the container.
                     visual_files = [
                         uploaded_file
                         for uploaded_file, visual in zip(media_files, media_visual)
@@ -473,8 +451,6 @@ def setup_creation_prompt(
                         ),
                     )
 
-                    # The audio objects were never sent; close them and open
-                    # fresh ones from the temp files for the playable message.
                     for audio_original in audio_originals:
                         audio_original.close()
                     media_files = []  # discord.py has consumed/closed the rest
@@ -493,9 +469,6 @@ def setup_creation_prompt(
                             for audio_file in audio_files:
                                 audio_file.close()
 
-                # Keep the original review-channel attachments in place. If an
-                # older submission only has an embed image URL, replace it with
-                # a real attachment so it remains visible in the review channel.
                 if attachments or review_media_files:
                     source_embed.set_image(url=None)
                     source_embed.set_thumbnail(url=None)
@@ -590,7 +563,6 @@ def setup_creation_prompt(
                     media_file.close()
                 temporary_directory.cleanup()
 
-            # Reviewed: stop tracking it for the 1-day resend.
             _pending.pop(message.id, None)
 
             verdict = "accepted" if accepted else "denied"
@@ -686,7 +658,6 @@ def setup_creation_prompt(
                         value=filenames[:1024],
                         inline=False,
                     )
-                    # Keep all media as normal message attachments, not embed images.
 
                     sent_message = await channel.send(
                         embed=embed,
@@ -781,7 +752,6 @@ def setup_creation_prompt(
                 for resend_file in files:
                     resend_file.close()
 
-        # Send first, delete after, so a failed send never loses the submission.
         try:
             await message.delete()
         except discord.NotFound:
@@ -839,8 +809,6 @@ def setup_creation_prompt(
                 if isinstance(channel, discord.TextChannel):
                     cache: dict[int, discord.Message] = {}
                     if channel_id != swept_channel_id:
-                        # First run (boot) or channel changed: read pending
-                        # submissions straight from Discord's history.
                         swept_channel_id = channel_id
                         _pending.clear()
                         async for old_message in channel.history(limit=PENDING_SCAN_LIMIT):
@@ -888,7 +856,6 @@ def setup_creation_prompt(
                 )
                 return None
 
-        # Recover the latest prompt after a bot restart, when the in-memory ID is lost.
         try:
             async for old_message in channel.history(limit=50):
                 if client.user is None or old_message.author.id != client.user.id:
@@ -912,9 +879,6 @@ def setup_creation_prompt(
         return None
 
     async def on_prompt_channel_message(message: discord.Message) -> None:
-        # Only react inside the configured prompt channel. Human messages and
-        # this bot's approved-creation posts should bump the prompt; other bots'
-        # messages are ignored.
         if message.guild is None:
             return
         channel = text_channel(message.guild, manager.creation_prompt_channel_id)
@@ -926,9 +890,6 @@ def setup_creation_prompt(
         ):
             return
 
-        # Ignore only the prompt itself, not every message sent by this bot.
-        # Check both the tracked ID and the prompt's title/component so the
-        # initial prompt won't trigger a refresh before its ID is tracked.
         is_prompt_message = message.id == _prompt_messages.get(channel.id)
         if not is_prompt_message:
             is_prompt_message = any(
@@ -953,7 +914,6 @@ def setup_creation_prompt(
                     logger.exception(
                         "Could not delete old creation prompt %s", old_prompt.id
                     )
-                    # Still send a fresh prompt so the upload control remains available.
             try:
                 await send_prompt(channel)
             except discord.HTTPException:
