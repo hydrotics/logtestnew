@@ -15,8 +15,6 @@ logger = logging.getLogger("discord-log-bot.settings")
 ApplyMainSettings = Callable[[int, int], None]
 ApplyForumSettings = Callable[[int, int, bool, int, int], None]
 ApplyCreationSettings = Callable[[int, int], None]
-ApplyBoosterSettings = Callable[[int, int, int], None]
-GetBoosterSettings = Callable[[], tuple[int, int, int]]
 ApplyGroupRankSettings = Callable[[int, int, int, int, str, str, str], None]
 GetGroupRankSettings = Callable[[], tuple[int, int, int, int, str, str, str]]
 ApplyGameBanSettings = Callable[[list[int], list[int]], None]
@@ -200,8 +198,6 @@ def build_settings_command(
     apply_main_settings: ApplyMainSettings,
     apply_forum_settings: ApplyForumSettings,
     apply_creation_settings: ApplyCreationSettings,
-    apply_booster_settings: ApplyBoosterSettings,
-    get_booster_settings: GetBoosterSettings,
     apply_group_rank_settings: ApplyGroupRankSettings,
     get_group_rank_settings: GetGroupRankSettings,
     apply_game_ban_settings: ApplyGameBanSettings,
@@ -228,7 +224,7 @@ def build_settings_command(
         return _has_role(user, int(getattr(manager, "staff_role_id", 0) or 0))
 
     def is_booster_staff(user: Any) -> bool:
-        return _has_role(user, int(get_booster_settings()[1] or 0))
+        return _has_role(user, int(CONFIG["booster"]["staff_team_role_id"] or 0))
 
     def is_forum_manager(user: Any) -> bool:
         return _has_role(user, int(getattr(manager, "forum_manager_role_id", 0) or 0))
@@ -237,15 +233,11 @@ def build_settings_command(
         return user.id == owner_id or is_main_staff(user) or is_booster_staff(user)
 
     # Forum settings are restricted to the bot owner and forum manager role.
-    # Having the booster staff role alone does NOT grant forum config access.
     def can_use_forum_config(user: Any) -> bool:
         return user.id == owner_id or is_forum_manager(user)
 
     def can_use_settings(user: Any) -> bool:
         return can_use_general_settings(user) or can_use_forum_config(user)
-
-    def can_use_booster_config(user: Any) -> bool:
-        return user.id == owner_id or is_booster_staff(user)
 
     def can_manage_group_rank(user: Any) -> bool:
         return is_main_staff_or_owner(user, manager=manager, owner_id=owner_id)
@@ -278,7 +270,7 @@ def build_settings_command(
     class MainConfigModal(discord.ui.Modal, title="Main Config"):
         staff_role = discord.ui.Label(
             text="Staff role",
-            description="Can run all commands except booster commands.",
+            description="Can run bot commands.",
             component=discord.ui.RoleSelect(
                 placeholder="Select a staff role (optional)",
                 min_values=0,
@@ -646,146 +638,6 @@ def build_settings_command(
                 f"Creation prompt channel: {prompt_text}\n"
                 f"Creation approval channel: {approve_text}",
             )
-
-    class BoosterConfigModal(discord.ui.Modal, title="Booster Config"):
-        booster_role = discord.ui.Label(
-            text="Booster role",
-            description="Members with this role can view their booster reveal.",
-            component=discord.ui.RoleSelect(
-                placeholder="Select the booster role",
-                min_values=0,
-                max_values=1,
-                required=False,
-            ),
-        )
-        staff_team_role = discord.ui.Label(
-            text="Staff team role",
-            description=(
-                "Members with this role can upload, trace and manage booster reveals."
-            ),
-            component=discord.ui.RoleSelect(
-                placeholder="Select the staff team role",
-                min_values=0,
-                max_values=1,
-                required=False,
-            ),
-        )
-        reveal_archive_channel = discord.ui.Label(
-            text="Reveal archive channel",
-            description="Text channel used to archive reveals so they survive restarts.",
-            component=discord.ui.ChannelSelect(
-                channel_types=[discord.ChannelType.text],
-                placeholder="Select the reveal archive channel",
-                min_values=0,
-                max_values=1,
-                required=False,
-            ),
-        )
-
-        def __init__(self) -> None:
-            super().__init__(timeout=UI_TIMEOUT)
-            booster_role_id, staff_team_role_id, archive_channel_id = (
-                get_booster_settings()
-            )
-            self.booster_role.component.default_values = (
-                [discord.Object(id=booster_role_id)] if booster_role_id else []
-            )
-            self.staff_team_role.component.default_values = (
-                [discord.Object(id=staff_team_role_id)] if staff_team_role_id else []
-            )
-            self.reveal_archive_channel.component.default_values = (
-                [discord.Object(id=archive_channel_id)] if archive_channel_id else []
-            )
-
-        async def on_submit(self, interaction: discord.Interaction) -> None:
-            if not can_use_booster_config(interaction.user):
-                await reply(
-                    interaction,
-                    "Only the booster staff team role can change booster settings.",
-                )
-                return
-            guild = interaction.guild
-            if guild is None:
-                await reply(
-                    interaction,
-                    "Run this command inside the server you want to configure.",
-                )
-                return
-
-            booster_values = self.booster_role.component.values
-            booster_role_id = int(booster_values[0].id) if booster_values else 0
-            if booster_role_id == guild.id:
-                await reply(
-                    interaction,
-                    "The @everyone role cannot be used as the booster role. "
-                    "Choose a specific role.",
-                )
-                return
-            if booster_role_id and guild.get_role(booster_role_id) is None:
-                await reply(
-                    interaction,
-                    "The selected booster role could not be found in this server.",
-                )
-                return
-
-            staff_values = self.staff_team_role.component.values
-            staff_team_role_id = int(staff_values[0].id) if staff_values else 0
-            if staff_team_role_id == guild.id:
-                await reply(
-                    interaction,
-                    "The @everyone role cannot be used as the staff team role. "
-                    "Choose a specific role.",
-                )
-                return
-            if staff_team_role_id and guild.get_role(staff_team_role_id) is None:
-                await reply(
-                    interaction,
-                    "The selected staff team role could not be found in this server.",
-                )
-                return
-
-            archive_values = self.reveal_archive_channel.component.values
-            archive_channel_id = int(archive_values[0].id) if archive_values else 0
-            if archive_channel_id:
-                archive = guild.get_channel(archive_channel_id)
-                if not isinstance(archive, discord.TextChannel):
-                    await reply(
-                        interaction,
-                        "The reveal archive channel must be a text channel in this server.",
-                    )
-                    return
-
-            _, previous_staff_team_role_id, _ = get_booster_settings()
-
-            try:
-                apply_booster_settings(
-                    booster_role_id,
-                    staff_team_role_id,
-                    archive_channel_id,
-                )
-            except Exception:
-                logger.exception("Could not save booster settings")
-                await reply(
-                    interaction,
-                    "I could not save the booster settings. Check the bot logs and try again.",
-                )
-                return
-
-            booster_text = f"<@&{booster_role_id}>" if booster_role_id else "not set"
-            staff_text = f"<@&{staff_team_role_id}>" if staff_team_role_id else "not set"
-            archive_text = f"<#{archive_channel_id}>" if archive_channel_id else "not set"
-            message = (
-                "**Booster settings saved.**\n"
-                f"Booster role: {booster_text}\n"
-                f"Staff team role: {staff_text}\n"
-                f"Reveal archive channel: {archive_text}"
-            )
-            if staff_team_role_id != previous_staff_team_role_id:
-                message += (
-                    "\nRestart the bot to apply the staff team role to the reveal "
-                    "history and stress-test tools."
-                )
-            await reply(interaction, message)
 
     class BoosterGroupRankChannelsModal(discord.ui.Modal, title="Booster Group Rank"):
         booster_role = discord.ui.Label(
@@ -1266,7 +1118,6 @@ def build_settings_command(
             *,
             show_main_config: bool = True,
             show_forum_config: bool = True,
-            show_booster_config: bool = True,
             show_booster_group_rank: bool = True,
             show_creation_approval: bool = True,
             show_game_ban: bool = False,
@@ -1280,9 +1131,6 @@ def build_settings_command(
 
             if not show_forum_config:
                 self.remove_item(self.forum_config)
-
-            if not show_booster_config:
-                self.remove_item(self.booster_config)
 
             if not show_booster_group_rank:
                 self.remove_item(self.booster_group_rank)
@@ -1312,13 +1160,6 @@ def build_settings_command(
                     await reply(
                         interaction,
                         "Only the bot owner can change the ping roles whitelist.",
-                    )
-                    return False
-            elif section == "booster":
-                if not can_use_booster_config(interaction.user):
-                    await reply(
-                        interaction,
-                        "Only the booster staff team role can use booster settings.",
                     )
                     return False
             elif section == "forum":
@@ -1369,19 +1210,6 @@ def build_settings_command(
         ) -> None:
             if await self._owner_only(interaction, section="forum"):
                 await interaction.response.send_modal(ForumConfigModal())
-
-        @discord.ui.button(
-            label="Booster config",
-            style=discord.ButtonStyle.secondary,
-            row=0,
-        )
-        async def booster_config(
-            self,
-            interaction: discord.Interaction,
-            button: discord.ui.Button,
-        ) -> None:
-            if await self._owner_only(interaction, section="booster"):
-                await interaction.response.send_modal(BoosterConfigModal())
 
         @discord.ui.button(
             label="Booster group rank",
@@ -1459,7 +1287,6 @@ def build_settings_command(
         view = SettingsMenuView(
             show_main_config=can_use_general_settings(interaction.user),
             show_forum_config=can_use_forum_config(interaction.user),
-            show_booster_config=can_use_booster_config(interaction.user),
             show_booster_group_rank=can_manage_group_rank(interaction.user),
             show_creation_approval=can_use_general_settings(interaction.user),
             show_game_ban=can_manage_game_ban(interaction.user),
@@ -1471,7 +1298,7 @@ def build_settings_command(
         )
 
         await interaction.response.send_message(
-            "Choose a configuration section:",
+            "# Bot Settings\n\nChoose a configuration section:",
             view=view,
             ephemeral=True,
         )
