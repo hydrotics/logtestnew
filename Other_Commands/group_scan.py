@@ -9,8 +9,14 @@ from typing import Any, NamedTuple
 
 import aiohttp
 import discord
+import sqlcipher3
 from discord import app_commands
 
+from secure_storage import (
+    EncryptedTextFileTooLarge,
+    ensure_encrypted_text_file,
+    read_encrypted_text_file,
+)
 from settings import CONFIG, is_main_staff_or_owner
 
 logger = logging.getLogger("discord-log-bot.group_scan")
@@ -720,19 +726,29 @@ def read_legacy_users() -> tuple[str, str | None]:
         return "", None
     path = Path(LEGACY_USERS_FILE)
     if not path.is_absolute():
-        path = Path(__file__).resolve().parent / path
+        path = Path(__file__).resolve().parent.parent / path
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
-            return "", (
-                f"{path.name} is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB "
-                "and was skipped."
-            )
-        return path.read_text(encoding="utf-8-sig", errors="replace"), None
+        content = read_encrypted_text_file(path, MAX_FILE_BYTES)
+        return content, None
     except FileNotFoundError:
         return "", f"{path.name} wasn't found, so only button requests were checked."
-    except OSError:
+    except EncryptedTextFileTooLarge:
+        return "", (
+            f"{path.name} is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB "
+            "and was skipped."
+        )
+    except (OSError, RuntimeError, ValueError, sqlcipher3.Error):
         logger.warning("Could not read the users file %s", path, exc_info=True)
         return "", f"{path.name} couldn't be read."
+
+
+def ensure_legacy_users_encrypted() -> None:
+    if not LEGACY_USERS_FILE:
+        return
+    path = Path(LEGACY_USERS_FILE)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent.parent / path
+    ensure_encrypted_text_file(path)
 
 
 async def _ensure_booster_cache(max_age: float) -> None:
