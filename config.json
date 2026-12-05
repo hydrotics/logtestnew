@@ -4,6 +4,7 @@
     "Colours are hex strings like \"#242429\". IDs are plain numbers. 0 = not set.",
     "Role mention presets use objects with \"visible_name\" and \"role_id\".",
     "Use actual server role IDs.",
+    "Set BOT_DATABASE_KEY as a Render secret to 64 hex characters (generate with: python -c \"import secrets; print(secrets.token_hex(32))\"). Keep the same key while retaining encrypted data.",
     "The legacy users.txt roster is stored as SQLCipher-encrypted users.txt.enc and decrypted only in memory."
   ],
   "defaults": {
@@ -80,8 +81,8 @@
       "ranked_history_limit": 2000,
       "list_field_limit": 1000,
       "max_list_fields": 3,
-      "notification_channel_id": 1571488779896627280,
-      "leaderboard_channel_id": 1571488779896627280
+      "notification_channel_id": 1272267950807580785,
+      "leaderboard_channel_id": 1272267950807580785
     },
     "colours": {
       "fallback_embed": "#242429",
@@ -110,10 +111,6 @@
     "role_mention": {
       "presets": [
         {
-          "visible_name": "Main Staff Role",
-          "role_id": 1272262536905101402
-        },
-        {
           "visible_name": "Sub Announcements",
           "role_id": 1272281012579336213
         },
@@ -130,16 +127,12 @@
           "role_id": 1272315425966784621
         },
         {
-          "visible_name": "Socials",
-          "role_id": 0
+          "visible_name": "Content Creator",
+          "role_id": 1275355277830389812
         },
         {
           "visible_name": "Game Announcements",
           "role_id": 1272272732943290448
-        },
-        {
-          "visible_name": "Content Creator",
-          "role_id": 1275355277830389812
         }
       ],
       "access_role_ids": [
