@@ -4,11 +4,12 @@ import asyncio
 import logging
 import math
 import os
-import sqlite3
 import tempfile
+import time
 from typing import Any
 
 import discord
+import sqlcipher3
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -30,25 +31,24 @@ def _build_status_embed_with_global_colour(job: Any) -> discord.Embed:
 
 create_log_module.build_status_embed = _build_status_embed_with_global_colour
 
-from Forum_Commands.create_log_command import build_create_log_commands
 from Other_Commands.creation_prompt_command import setup_creation_prompt
 from Other_Commands.echo_command import build_echo_commands
+from Other_Commands.help_command import build_help_command
 from Other_Commands.leaderboard import build_leaderboard_command
 from RoleMention_app import (
     apply_role_mention_settings,
     build_role_mention_app,
     get_role_mention_settings,
 )
-from Forum_Commands.status_command import build_status_command
 from settings import (
     BOT_SETTINGS,
     CONFIG,
     DEFAULT_RUNTIME_SETTINGS,
-    DEFAULT_SETTINGS,
     build_settings_command,
 )
 from Other_Commands.group_scan import (
     apply_group_rank_settings,
+    ensure_legacy_users_encrypted,
     get_group_rank_settings,
     setup_booster_user_prompt,
     setup_fetch_rank,
@@ -80,6 +80,7 @@ FORUM_CHANNEL_ID = DEFAULT_RUNTIME_SETTINGS["forum_channel_id"]
 DISCORD_GUILD_ID = DEFAULT_RUNTIME_SETTINGS["guild_id"]
 CREATE_CONCURRENCY = int(BOT_SETTINGS["create_concurrency"])
 COMMAND_SYNC_ATTEMPTS = max(1, int(BOT_SETTINGS["command_sync_attempts"]))
+MEMBER_DEPARTURE_SWEEP_SECONDS = 24 * 60 * 60
 
 try:
     owner_id_value = os.getenv("BOT_OWNER_ID", "").strip()
@@ -108,7 +109,6 @@ intents = discord.Intents.default()
 intents.members = True
 
 
-FORUM_MANAGER_COMMANDS = {str(name) for name in BOT_SETTINGS["forum_manager_commands"]}
 # These check their own roles inside the command.
 GAME_BAN_COMMANDS = {"remote_ban", "fetch_ban", "remote_unban"}
 ROLE_MENTION_COMMANDS = {"Mention Role"}
@@ -135,6 +135,8 @@ class LogCommandTree(app_commands.CommandTree):
 
         if command_name in GAME_BAN_COMMANDS or command_name in ROLE_MENTION_COMMANDS:
             return True
+        if command_name == "help":
+            return True
 
         member_roles = (
             {role.id for role in interaction.user.roles}
@@ -143,26 +145,17 @@ class LogCommandTree(app_commands.CommandTree):
         )
         forum_manager_id = int(getattr(manager, "forum_manager_role_id", 0) or 0)
 
-        if command_name in FORUM_MANAGER_COMMANDS:
-            if interaction.user.id == BOT_OWNER_ID:
-                return True
-            if forum_manager_id and forum_manager_id in member_roles:
-                return True
-            await self._deny(
-                interaction,
-                "You need the forum manager role to use this command.",
-            )
-            return False
-
         if command_name == "settings":
-            booster_staff_id = int(getattr(booster, "STAFF_TEAM_ROLE_ID", 0) or 0)
-            if (booster_staff_id and booster_staff_id in member_roles) or (
-                forum_manager_id and forum_manager_id in member_roles
+            booster_staff_id = int(
+                CONFIG["booster"]["staff_team_role_id"] or 0
+            )
+            if (
+                forum_manager_id
+                and forum_manager_id in member_roles
+                or booster_staff_id
+                and booster_staff_id in member_roles
             ):
                 return True
-
-        if booster.is_booster_interaction(interaction):
-            return True
 
         if interaction.user.id == BOT_OWNER_ID:
             return True
@@ -218,6 +211,8 @@ class LogBot(discord.Client):
         self.commands_ready = asyncio.Event()
         self.command_setup_error: Exception | None = None
         self.keepalive = KeepAliveServer(self._health_snapshot)
+        self.member_departure_cleanup_task: asyncio.Task | None = None
+        self.started_at = time.monotonic()
 
     def _health_snapshot(self) -> dict[str, Any]:
         latency = self.latency
@@ -230,17 +225,11 @@ class LogBot(discord.Client):
         }
 
     async def setup_hook(self) -> None:
+        ensure_legacy_users_encrypted()
         try:
             await self.keepalive.start()
         except Exception:
             logger.exception("Keep-alive server failed to start")
-
-        try:
-            await booster.setup_hook(self)
-        except Exception:
-            logger.exception("Booster reveal setup failed")
-
-        booster_commands = booster.collect_commands(self.tree)
 
         guild_id = log_manager.guild_id or DISCORD_GUILD_ID
         if not guild_id and log_manager.forum_channel_id:
@@ -283,6 +272,7 @@ class LogBot(discord.Client):
             manager=log_manager,
             owner_id=BOT_OWNER_ID,
         )
+        help_command = build_help_command(bot=self, started_at=self.started_at)
         role_mention_app = build_role_mention_app(owner_id=BOT_OWNER_ID)
         settings_command = build_settings_command(
             owner_id=BOT_OWNER_ID,
@@ -290,8 +280,6 @@ class LogBot(discord.Client):
             apply_main_settings=apply_main_settings,
             apply_forum_settings=apply_forum_settings,
             apply_creation_settings=apply_creation_settings,
-            apply_booster_settings=apply_booster_settings,
-            get_booster_settings=get_booster_settings,
             apply_group_rank_settings=apply_group_rank_settings,
             get_group_rank_settings=get_group_rank_settings,
             apply_game_ban_settings=apply_game_ban_settings,
@@ -302,31 +290,19 @@ class LogBot(discord.Client):
             get_role_mention_settings=get_role_mention_settings,
         )
         forum_commands = (
-            build_create_log_commands(manager=log_manager, owner_id=BOT_OWNER_ID),
-            build_status_command(manager=log_manager, owner_id=BOT_OWNER_ID),
             fetch_rank_command,
             booster_user_prompt_command,
             *game_ban_commands,
             game_unban_command,
             creation_prompt_command,
             leaderboard_command,
+            help_command,
             role_mention_app,
             settings_command,
             *echo_commands,
         )
 
-        forum_names = {command.name for command in forum_commands}
-        accepted_booster_commands = []
-        for command in booster_commands:
-            if command.name in forum_names:
-                logger.error(
-                    "Booster command %r conflicts with an existing command name and was not registered.",
-                    command.name,
-                )
-                continue
-            accepted_booster_commands.append(command)
-
-        current_commands = (*forum_commands, *accepted_booster_commands)
+        current_commands = forum_commands
         expected_names = {command.name for command in current_commands}
 
         last_error: Exception | None = None
@@ -402,10 +378,6 @@ class LogBot(discord.Client):
                         f"Expected {sorted(expected_names)}, got {sorted(synced_names)}."
                     )
 
-                status_command = next(
-                    command for command in synced if command.name == "status"
-                )
-                log_manager.status_mention = status_command.mention
                 database.set_setting(
                     "command_sync_guild_id", str(int(guild_id or 0))
                 )
@@ -440,8 +412,42 @@ class LogBot(discord.Client):
             self.command_setup_error,
         )
 
+    def schedule_member_departure_cleanup(self) -> None:
+        if (
+            self.member_departure_cleanup_task is None
+            or self.member_departure_cleanup_task.done()
+        ):
+            self.member_departure_cleanup_task = asyncio.create_task(
+                self._member_departure_cleanup_loop(),
+                name="member-departure-cleanup",
+            )
+
+    async def _member_departure_cleanup_loop(self) -> None:
+        while not self.is_closed():
+            try:
+                guild_id = log_manager.guild_id or DISCORD_GUILD_ID
+                guild = self.get_guild(guild_id) if guild_id else None
+                if guild is None:
+                    logger.warning(
+                        "Could not find the configured guild for departed-member cleanup."
+                    )
+                else:
+                    await log_manager.cleanup_departed_member_logs(guild)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Daily departed-member cleanup failed.")
+
+            await asyncio.sleep(MEMBER_DEPARTURE_SWEEP_SECONDS)
+
     async def close(self) -> None:
-        booster.shutdown()
+        if self.member_departure_cleanup_task is not None:
+            self.member_departure_cleanup_task.cancel()
+            await asyncio.gather(
+                self.member_departure_cleanup_task,
+                return_exceptions=True,
+            )
+            self.member_departure_cleanup_task = None
         await self.keepalive.stop()
         await super().close()
         database.close()
@@ -466,7 +472,7 @@ def _open_database(configured_path: str) -> tuple[Database, str]:
 
     try:
         return Database(configured_path), configured_path
-    except (PermissionError, OSError, sqlite3.OperationalError) as exc:
+    except (PermissionError, OSError, sqlcipher3.OperationalError) as exc:
         if not should_fallback(exc):
             raise
         if os.path.abspath(configured_path) == os.path.abspath(fallback_path):
@@ -500,11 +506,6 @@ default_creation_prompt_channel_id = DEFAULT_RUNTIME_SETTINGS[
 default_creation_approve_channel_id = DEFAULT_RUNTIME_SETTINGS[
     "creation_approve_channel_id"
 ]
-default_booster_role_id = DEFAULT_RUNTIME_SETTINGS["booster_role_id"]
-default_staff_team_role_id = DEFAULT_RUNTIME_SETTINGS["staff_team_role_id"]
-default_reveal_archive_channel_id = DEFAULT_RUNTIME_SETTINGS[
-    "reveal_archive_channel_id"
-]
 default_group_rank_booster_role_id = DEFAULT_RUNTIME_SETTINGS[
     "group_rank_booster_role_id"
 ]
@@ -529,12 +530,6 @@ apply_group_rank_settings(
     default_roleshift_to,
 )
 
-os.environ["BOOSTER_ROLE_ID"] = str(default_booster_role_id)
-os.environ["STAFF_TEAM_ROLE_ID"] = str(default_staff_team_role_id)
-os.environ["REVEAL_ARCHIVE_CHANNEL_ID"] = str(default_reveal_archive_channel_id)
-
-from booster_commands import booster_reveal as booster
-
 FORUM_CHANNEL_ID = default_forum_id
 forum_pacer.forum_channel_id = FORUM_CHANNEL_ID
 log_manager = LogManager(
@@ -552,14 +547,6 @@ log_manager.guild_id = default_guild_id
 log_manager.creation_prompt_channel_id = default_creation_prompt_channel_id
 log_manager.creation_approve_channel_id = default_creation_approve_channel_id
 log_manager.set_auto_log(default_auto_create_enabled)
-
-booster.install(
-    bot,
-    booster_role_id=default_booster_role_id,
-    staff_team_role_id=default_staff_team_role_id,
-    reveal_archive_channel_id=default_reveal_archive_channel_id,
-    owner_id=BOT_OWNER_ID,
-)
 
 
 def apply_main_settings(staff_role_id: int, embed_colour_value: int) -> None:
@@ -595,34 +582,12 @@ def apply_creation_settings(prompt_channel_id: int, approve_channel_id: int) -> 
     log_manager.creation_approve_channel_id = int(approve_channel_id)
 
 
-def get_booster_settings() -> tuple[int, int, int]:
-    return (
-        int(booster.BOOSTER_ROLE_ID),
-        int(booster.STAFF_TEAM_ROLE_ID),
-        int(booster.REVEAL_ARCHIVE_CHANNEL_ID),
-    )
-
-
-def apply_booster_settings(
-    booster_role_id: int,
-    staff_team_role_id: int,
-    reveal_archive_channel_id: int,
-) -> None:
-    booster.update_config(
-        booster_role_id=int(booster_role_id),
-        staff_team_role_id=int(staff_team_role_id),
-        reveal_archive_channel_id=int(reveal_archive_channel_id),
-    )
-
-
 @tree.error
 async def on_app_command_error(
     interaction: discord.Interaction,
     error: app_commands.AppCommandError,
 ) -> None:
-    if booster.is_booster_interaction(interaction):
-        message = booster.command_error_message(error)
-    elif isinstance(error, app_commands.CheckFailure):
+    if isinstance(error, app_commands.CheckFailure):
         message = "You do not have permission to use this command."
     else:
         logger.error("Unhandled command error", exc_info=error)
@@ -650,6 +615,17 @@ async def on_member_join(member: discord.Member) -> None:
         await log_manager.ensure_member_has_log(member)
     except Exception:
         logger.exception("Auto-log failed for joined member %s", member.id)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member) -> None:
+    if member.guild.id != log_manager.guild_id:
+        return
+
+    try:
+        await log_manager.delete_departed_member_log(member.id)
+    except Exception:
+        logger.exception("Member-log cleanup failed for departed member %s", member.id)
 
 
 @bot.event
@@ -692,25 +668,15 @@ async def on_ready() -> None:
         bot.user.id if bot.user else "unknown",
     )
 
+    if log_manager.forum_channel_id:
+        bot.schedule_member_departure_cleanup()
+
     if bot.command_setup_error is not None:
         logger.error("Commands are not ready: %s", bot.command_setup_error)
     elif bot.commands_ready.is_set():
         logger.info("Command registration is stable; no command resync on reconnect.")
         if log_manager.forum_channel_id:
             log_manager.schedule_auto_reconcile()
-
-    await booster.on_ready_hook()
-
-
-@bot.event
-async def on_disconnect() -> None:
-    booster.on_disconnect_hook()
-
-
-@bot.event
-async def on_resumed() -> None:
-    booster.on_resumed_hook()
-
 
 @bot.event
 async def on_error(event: str, *args, **kwargs) -> None:
