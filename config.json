@@ -1,8 +1,10 @@
+
 {
   "_readme": [
     "Colours are hex strings like \"#242429\". IDs are plain numbers. 0 = not set.",
     "Role mention presets use objects with \"visible_name\" and \"role_id\".",
-    "Use actual server role IDs."
+    "Use actual server role IDs.",
+    "The legacy users.txt roster is stored as SQLCipher-encrypted users.txt.enc and decrypted only in memory."
   ],
   "defaults": {
     "bot": {
@@ -42,7 +44,7 @@
     "booster_group_rank": {
       "booster_role_id": 1272315425966784621,
       "username_channel_id": 1576686550106898673,
-      "booster_rank_channel_id": 1571488779896627280,
+      "booster_rank_channel_id": 1272267950807580785,
       "roleshift_channel_id": 1354041307500380172,
       "group_name": "Mythic Reliques",
       "roleshift_from": "Booster",
@@ -108,6 +110,10 @@
     "role_mention": {
       "presets": [
         {
+          "visible_name": "Main Staff Role",
+          "role_id": 1272262536905101402
+        },
+        {
           "visible_name": "Sub Announcements",
           "role_id": 1272281012579336213
         },
@@ -124,12 +130,16 @@
           "role_id": 1272315425966784621
         },
         {
-          "visible_name": "Content Creator",
-          "role_id": 1275355277830389812
+          "visible_name": "Socials",
+          "role_id": 0
         },
         {
           "visible_name": "Game Announcements",
           "role_id": 1272272732943290448
+        },
+        {
+          "visible_name": "Content Creator",
+          "role_id": 1275355277830389812
         }
       ],
       "access_role_ids": [
